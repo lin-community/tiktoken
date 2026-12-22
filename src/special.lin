@@ -1,0 +1,131 @@
+//! Flat-arena trie for scanning configured special tokens in O(input bytes).
+
+/// A special token definition: literal text and its reserved token id.
+pub struct SpecialToken {
+	pub text: String
+	pub id: U32
+}
+
+def SpecialToken {
+	/// Creates a special token entry.
+	@NoGC
+	pub fun New(text: String, id: U32) -> SpecialToken {
+		SpecialToken{ text: text; id: id }
+	}
+}
+
+/// Flat adjacency-list trie over special token bytes.
+pub struct SpecialTrie {
+	head: List[I32]
+	edgeChar: List[U8]
+	edgeNext: List[I32]
+	edgeTo: List[I32]
+	nodeToken: List[I32]
+	firstByte: List[Bool]
+}
+
+fun BuildSpecialTrie(tokens: List[SpecialToken]) -> SpecialTrie {
+	let head: List[I32] = []
+	let edgeChar: List[U8] = []
+	let edgeNext: List[I32] = []
+	let edgeTo: List[I32] = []
+	let nodeToken: List[I32] = []
+	let firstByte: List[Bool] = []
+	var b: I64 = 0
+	for b < 256 {
+		firstByte.Push(false)
+		b += 1
+	}
+	head.Push(-1)
+	nodeToken.Push(-1)
+
+	var ti: I64 = 0
+	for ti < tokens.Len() {
+		let bytes = tokens[ti].text.Bytes()
+		if bytes.Len() > 0 {
+			firstByte[bytes[0] as I64] = true
+		}
+		var node: I64 = 0
+		var i: I64 = 0
+		for i < bytes.Len() {
+			let ch = bytes[i]
+			var found: I64 = -1
+			var e: I64 = head[node] as I64
+			for e >= 0 {
+				let ei = e
+				if edgeChar[ei] == ch {
+					found = edgeTo[ei] as I64
+					break
+				}
+				e = edgeNext[ei] as I64
+			}
+			if found < 0 {
+				let newNode = head.Len()
+				head.Push(-1)
+				nodeToken.Push(-1)
+				let edgeIndex = edgeChar.Len()
+				edgeChar.Push(ch)
+				edgeTo.Push(newNode as I32)
+				edgeNext.Push(head[node])
+				head[node] = edgeIndex as I32
+				found = newNode
+			}
+			node = found
+			i += 1
+		}
+		nodeToken[node] = ti as I32
+		ti += 1
+	}
+	SpecialTrie{
+		head: head
+		edgeChar: edgeChar
+		edgeNext: edgeNext
+		edgeTo: edgeTo
+		nodeToken: nodeToken
+		firstByte: firstByte
+	}
+}
+
+def SpecialTrie {
+	/// Returns `true` if `self` has at least one special token whose first byte is `b`.
+	@NoGC
+	pub fun MayStart(self, b: U8) -> Bool {
+		self.firstByte[b as I64]
+	}
+
+	/// Scans `data` at `pos` for the longest special token prefix.
+	///
+	/// Returns packed `((specialIndex + 1) << 32) | matchedLength`, or `0` when no special
+	/// token starts at `pos`.
+	@NoGC
+	pub fun MatchAt(self, data: Slice[U8], pos: I64) -> I64 {
+		let n = data.Len()
+		if pos < 0 || pos >= n { return 0 }
+		if !self.firstByte[data[pos] as I64] { return 0 }
+		var node: I64 = 0
+		var i: I64 = pos
+		var best: I64 = 0
+		for i < n {
+			let ch = data[i]
+			var nextNode: I64 = -1
+			var e: I64 = self.head[node] as I64
+			for e >= 0 {
+				let ei = e
+				if self.edgeChar[ei] == ch {
+					nextNode = self.edgeTo[ei] as I64
+					break
+				}
+				e = self.edgeNext[ei] as I64
+			}
+			if nextNode < 0 { break }
+			node = nextNode
+			let tok = self.nodeToken[node] as I64
+			if tok >= 0 {
+				let len = i - pos + 1
+				best = tok + 1 << 32 | len
+			}
+			i += 1
+		}
+		best
+	}
+}

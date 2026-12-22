@@ -1,0 +1,466 @@
+//! `@NoGC` linear-time pre-tokenizer compatible with `cl100k_base` and `o200k_base`.
+//!
+//! Rules (faithful to OpenAI tiktoken's regexes, implemented without regex/ReDoS):
+//! - `cl100k`: contractions `'s|'t|'re|'ve|'m|'ll|'d` (case-insensitive),
+//!   optional non-CR/LF/letter/number prefix + letter run, 1-3 numbers,
+//!   optional ASCII space + symbol run + trailing CR/LF, whitespace up to last newline,
+//!   then whitespace splitting before a non-space.
+//! - `o200k`: same letter/contraction grouping with contraction suffix attached to the
+//!   letter run and `/` included in trailing punctuation/newline runs.
+
+const UNI_LETTER_START: Slice[I32] = [192, 880, 1329, 1488, 1536, 1872, 2304, 5024, 6016, 7680, 11264, 11568, 12352, 12704, 12784, 13312, 19968, 42560, 44032, 63744, 64275, 64285, 65136, 65313, 65345, 65382, 131072]
+const UNI_LETTER_END: Slice[I32] = [767, 1327, 1415, 1522, 1791, 1919, 4991, 5759, 6319, 8191, 11519, 11647, 12687, 12735, 12799, 19903, 42191, 42655, 55215, 64262, 64279, 65023, 65279, 65338, 65370, 65500, 195103]
+
+const UNI_NUMBER_START: Slice[I32] = [1632, 1776, 1984, 2406, 2534, 2662, 2790, 2918, 3046, 3174, 3302, 3430, 3558, 3664, 3792, 3872, 4160, 6112, 6160, 65296, 120782]
+const UNI_NUMBER_END: Slice[I32] = [1641, 1785, 1993, 2415, 2543, 2671, 2799, 2927, 3055, 3183, 3311, 3439, 3567, 3673, 3801, 3881, 4169, 6121, 6169, 65305, 120831]
+
+/// Byte span of one pre-tokenizer piece inside the input buffer.
+pub struct PieceSpan {
+	pub start: I64
+	pub end: I64
+}
+
+@NoGC
+fun InSortedRanges(cp: I64, starts: Slice[I32], ends: Slice[I32]) -> Bool {
+	var lo: I64 = 0
+	var hi: I64 = starts.Len() - 1
+	for lo <= hi {
+		let mid = (lo + hi) / 2
+		let s = starts[mid] as I64
+		let e = ends[mid] as I64
+		if cp < s {
+			hi = mid - 1
+		} else if cp > e {
+			lo = mid + 1
+		} else {
+			return true
+		}
+	}
+	false
+}
+
+@NoGC
+fun IsUnicodeSpace(cp: I64) -> Bool {
+	if cp == 0x20 || cp >= 0x09 && cp <= 0x0D { return true }
+	cp == 0xA0 || cp == 0x1680 || cp >= 0x2000 && cp <= 0x200A || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+@NoGC
+fun IsUnicodeNumber(cp: I64) -> Bool {
+	if cp >= 0x30 && cp <= 0x39 { return true }
+	if cp < 0x660 { return false }
+	InSortedRanges(cp, UNI_NUMBER_START, UNI_NUMBER_END)
+}
+
+@NoGC
+fun IsUnicodeLetter(cp: I64) -> Bool {
+	if cp >= 0x41 && cp <= 0x5A || cp >= 0x61 && cp <= 0x7A { return true }
+	if cp < 0xC0 { return false }
+	InSortedRanges(cp, UNI_LETTER_START, UNI_LETTER_END)
+}
+
+/// Character class: 0 = other/symbol, 1 = letter, 2 = number, 3 = whitespace.
+@NoGC
+fun CpClass(cp: I64) -> I64 {
+	if cp < 0x80 {
+		if cp == 0x20 || cp >= 0x09 && cp <= 0x0D { return 3 }
+		if cp >= 0x41 && cp <= 0x5A || cp >= 0x61 && cp <= 0x7A { return 1 }
+		if cp >= 0x30 && cp <= 0x39 { return 2 }
+		return 0
+	}
+	if IsUnicodeSpace(cp) { return 3 }
+	if IsUnicodeNumber(cp) { return 2 }
+	if IsUnicodeLetter(cp) { return 1 }
+	0
+}
+
+@NoGC
+fun IsCrLf(cp: I64) -> Bool {
+	cp == 0x0D || cp == 0x0A
+}
+
+/// Decodes one UTF-8 sequence at `pos`, returning `(codepoint << 3) | byteLength`.
+/// Invalid or truncated sequences yield `(0xFFFD << 3) | 1` so scanning always advances.
+@NoGC
+fun DecodeUtf8At(data: Slice[U8], pos: I64) -> I64 {
+	let n = data.Len()
+	let b0 = data[pos] as I64
+	if b0 < 0x80 { return b0 << 3 | 1 }
+	if b0 >= 0xC2 && b0 <= 0xDF {
+		if pos + 1 >= n { return 0xFFFD << 3 | 1 }
+		let b1 = data[pos + 1] as I64
+		if b1 & 0xC0 != 0x80 { return 0xFFFD << 3 | 1 }
+		let cp = (b0 & 0x1F) << 6 | b1 & 0x3F
+		return cp << 3 | 2
+	}
+	if b0 >= 0xE0 && b0 <= 0xEF {
+		if pos + 2 >= n { return 0xFFFD << 3 | 1 }
+		let b1 = data[pos + 1] as I64
+		let b2 = data[pos + 2] as I64
+		if b2 & 0xC0 != 0x80 { return 0xFFFD << 3 | 1 }
+		if b0 == 0xE0 {
+			if b1 < 0xA0 || b1 > 0xBF { return 0xFFFD << 3 | 1 }
+		} else if b0 == 0xED {
+			if b1 < 0x80 || b1 > 0x9F { return 0xFFFD << 3 | 1 }
+		} else if b1 & 0xC0 != 0x80 {
+			return 0xFFFD << 3 | 1
+		}
+		let cp = (b0 & 0x0F) << 12 | (b1 & 0x3F) << 6 | b2 & 0x3F
+		return cp << 3 | 3
+	}
+	if b0 >= 0xF0 && b0 <= 0xF4 {
+		if pos + 3 >= n { return 0xFFFD << 3 | 1 }
+		let b1 = data[pos + 1] as I64
+		let b2 = data[pos + 2] as I64
+		let b3 = data[pos + 3] as I64
+		if b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 { return 0xFFFD << 3 | 1 }
+		if b0 == 0xF0 {
+			if b1 < 0x90 || b1 > 0xBF { return 0xFFFD << 3 | 1 }
+		} else if b0 == 0xF4 {
+			if b1 < 0x80 || b1 > 0x8F { return 0xFFFD << 3 | 1 }
+		} else if b1 & 0xC0 != 0x80 {
+			return 0xFFFD << 3 | 1
+		}
+		let cp = (b0 & 0x07) << 18 | (b1 & 0x3F) << 12 | (b2 & 0x3F) << 6 | b3 & 0x3F
+		return cp << 3 | 4
+	}
+	0xFFFD << 3 | 1
+}
+
+@NoGC
+fun AsciiLower(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' { return (b + 32) as U8 }
+	b
+}
+
+/// Length (including apostrophe) of a contraction starting at `pos`, or `0` if none.
+@NoGC
+fun ContractionLenAt(data: Slice[U8], pos: I64) -> I64 {
+	let n = data.Len()
+	if pos < 0 || pos >= n || data[pos] != b'\'' { return 0 }
+	if pos + 1 >= n { return 0 }
+	let c1 = AsciiLower(data[pos + 1])
+	if c1 == b's' || c1 == b't' || c1 == b'm' || c1 == b'd' { return 2 }
+	if pos + 2 < n {
+		let c2 = AsciiLower(data[pos + 2])
+		if c1 == b'r' && c2 == b'e' || c1 == b'v' && c2 == b'e' || c1 == b'l' && c2 == b'l' {
+			return 3
+		}
+	}
+	0
+}
+
+@NoGC
+fun ConsumeLetterRun(data: Slice[U8], start: I64, kind: PreTokenizerKind) -> I64 {
+	let n = data.Len()
+	var end = start
+	for end < n {
+		let b = data[end]
+		if b < 0x80 as U8 {
+			if b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' {
+				end += 1
+				continue
+			}
+			break
+		}
+		let q = DecodeUtf8At(data, end)
+		if CpClass(q >> 3) != 1 { break }
+		end += q & 7
+	}
+	if kind == .O200k {
+		let clen = ContractionLenAt(data, end)
+		if clen > 0 {
+			end += clen
+		}
+	}
+	end
+}
+
+/// Returns the exclusive end offset of the next pre-tokenizer piece starting at `start`.
+///
+/// Pure, allocation-free, and guaranteed to advance by at least one byte for `start < len`.
+@NoGC
+@Inline
+pub fun NextPieceEnd(data: Slice[U8], start: I64, kind: PreTokenizerKind) -> I64 {
+	let n = data.Len()
+	if start < 0 || start >= n { return start }
+	if kind == .ByteOnly { return start + 1 }
+
+	var cp: I64 = 0
+	var len: I64 = 1
+	let firstByte = data[start]
+	if firstByte < 0x80 as U8 {
+		cp = firstByte as I64
+	} else {
+		let packed = DecodeUtf8At(data, start)
+		cp = packed >> 3
+		len = packed & 7
+	}
+
+	if kind == .Cl100k && cp == 0x27 {
+		let clen = ContractionLenAt(data, start)
+		if clen > 0 { return start + clen }
+	}
+
+	let cls = CpClass(cp)
+
+	// Rule: optional non-CR/LF/letter/number prefix + letter run.
+	if cls == 1 { return ConsumeLetterRun(data, start, kind) }
+	if !IsCrLf(cp) && cls != 2 {
+		let nextPos = start + len
+		if nextPos < n {
+			let nb = data[nextPos]
+			if nb < 0x80 as U8 {
+				if nb >= b'A' && nb <= b'Z' || nb >= b'a' && nb <= b'z' {
+					return ConsumeLetterRun(data, nextPos, kind)
+				}
+			} else {
+				let q = DecodeUtf8At(data, nextPos)
+				if CpClass(q >> 3) == 1 { return ConsumeLetterRun(data, nextPos, kind) }
+			}
+		}
+	}
+
+	// Rule: 1-3 consecutive number codepoints.
+	if cls == 2 {
+		var end = start
+		var count: I64 = 0
+		for end < n && count < 3 {
+			let b = data[end]
+			if b < 0x80 as U8 {
+				if b < b'0' || b > b'9' { break }
+				end += 1
+				count += 1
+				continue
+			}
+			let q = DecodeUtf8At(data, end)
+			if CpClass(q >> 3) != 2 { break }
+			end += q & 7
+			count += 1
+		}
+		return end
+	}
+
+	// Rule: optional single ASCII space + non-whitespace symbol run + trailing newlines.
+	var symStart: I64 = -1
+	if cls == 0 {
+		symStart = start
+	} else if cp == 0x20 {
+		let nextPos = start + 1
+		if nextPos < n {
+			let nb = data[nextPos]
+			if nb < 0x80 as U8 {
+				let isOther = !(nb == b' ' || nb >= 0x09 as U8 && nb <= 0x0D as U8 || nb >= b'A' && nb <= b'Z' || nb >= b'a' && nb <= b'z' || nb >= b'0' && nb <= b'9')
+				if isOther {
+					symStart = nextPos
+				}
+			} else {
+				let q = DecodeUtf8At(data, nextPos)
+				if CpClass(q >> 3) == 0 {
+					symStart = nextPos
+				}
+			}
+		}
+	}
+	if symStart >= 0 {
+		var end = symStart
+		for end < n {
+			let b = data[end]
+			if b < 0x80 as U8 {
+				let isOther = !(b == b' ' || b >= 0x09 as U8 && b <= 0x0D as U8 || b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9')
+				if !isOther { break }
+				end += 1
+				continue
+			}
+			let q = DecodeUtf8At(data, end)
+			if CpClass(q >> 3) != 0 { break }
+			end += q & 7
+		}
+		for end < n {
+			let b = data[end]
+			if b == b'\r' || b == b'\n' {
+				end += 1
+			} else if kind == .O200k && b == b'/' {
+				end += 1
+			} else {
+				break
+			}
+		}
+		return end
+	}
+
+	// Whitespace rules.
+	if cls == 3 {
+		var runEnd = start
+		var lastNewlineEnd: I64 = 0
+		var lastCpStart = start
+		var count: I64 = 0
+		for runEnd < n {
+			let b = data[runEnd]
+			if b < 0x80 as U8 {
+				let isSpace = b == b' ' || b >= 0x09 as U8 && b <= 0x0D as U8
+				if !isSpace { break }
+				if b == b'\r' || b == b'\n' {
+					lastNewlineEnd = runEnd + 1
+				}
+				lastCpStart = runEnd
+				runEnd += 1
+				count += 1
+				continue
+			}
+			let q = DecodeUtf8At(data, runEnd)
+			let qcp = q >> 3
+			if CpClass(qcp) != 3 { break }
+			let qlen = q & 7
+			if IsCrLf(qcp) {
+				lastNewlineEnd = runEnd + qlen
+			}
+			lastCpStart = runEnd
+			runEnd += qlen
+			count += 1
+		}
+		if lastNewlineEnd > 0 { return lastNewlineEnd }
+		if runEnd >= n { return runEnd }
+		if count >= 2 { return lastCpStart }
+		return runEnd
+	}
+
+	start + len
+}
+
+/// Appends all piece spans of `data` to caller-owned `out` (cleared? no — appends).
+pub fun PreTokenizeSpansInto(data: Slice[U8], kind: PreTokenizerKind, out: List[PieceSpan]) {
+	let n = data.Len()
+	var pos: I64 = 0
+	for pos < n {
+		let end = NextPieceEnd(data, pos, kind)
+		let e = if end <= pos { pos + 1 } else { end }
+		out.Push(PieceSpan{ start: pos; end: e })
+		pos = e
+	}
+}
+
+/// Returns all pre-tokenizer pieces as raw-byte `String` values (for tests/tools).
+pub fun PreTokenizeToStrings(data: Slice[U8], kind: PreTokenizerKind) -> List[String] {
+	let spans: List[PieceSpan] = []
+	PreTokenizeSpansInto(data, kind, spans)
+	let out: List[String] = List[String].WithCapacity(spans.Len())
+	var i: I64 = 0
+	for i < spans.Len() {
+		let part = data[spans[i].start..spans[i].end]
+		out.Push(String.FromBytes(part))
+		i += 1
+	}
+	out
+}
+
+/// Counts pieces without allocating (used by scaling diagnostics).
+@NoGC
+pub fun PreTokenizeCount(data: Slice[U8], kind: PreTokenizerKind) -> I64 {
+	let n = data.Len()
+	var pos: I64 = 0
+	var count: I64 = 0
+	for pos < n {
+		let end = NextPieceEnd(data, pos, kind)
+		let e = if end <= pos { pos + 1 } else { end }
+		pos = e
+		count += 1
+	}
+	count
+}
+
+/// Strict RFC 3629 UTF-8 validation over a byte list (NUL allowed).
+@NoGC
+pub fun IsValidUtf8Bytes(data: Slice[U8]) -> Bool {
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		let b0 = data[i] as I64
+		if b0 < 0x80 {
+			i += 1
+		} else if b0 >= 0xC2 && b0 <= 0xDF {
+			if i + 1 >= n { return false }
+			let b1 = data[i + 1] as I64
+			if b1 & 0xC0 != 0x80 { return false }
+			i += 2
+		} else if b0 >= 0xE0 && b0 <= 0xEF {
+			if i + 2 >= n { return false }
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			if b2 & 0xC0 != 0x80 { return false }
+			if b0 == 0xE0 {
+				if b1 < 0xA0 || b1 > 0xBF { return false }
+			} else if b0 == 0xED {
+				if b1 < 0x80 || b1 > 0x9F { return false }
+			} else if b1 & 0xC0 != 0x80 {
+				return false
+			}
+			i += 3
+		} else if b0 >= 0xF0 && b0 <= 0xF4 {
+			if i + 3 >= n { return false }
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			let b3 = data[i + 3] as I64
+			if b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 { return false }
+			if b0 == 0xF0 {
+				if b1 < 0x90 || b1 > 0xBF { return false }
+			} else if b0 == 0xF4 {
+				if b1 < 0x80 || b1 > 0x8F { return false }
+			} else if b1 & 0xC0 != 0x80 {
+				return false
+			}
+			i += 4
+		} else {
+			return false
+		}
+	}
+	true
+}
+
+/// Returns the length of the longest well-formed UTF-8 prefix of `data`.
+@NoGC
+pub fun ValidUtf8PrefixLen(data: Slice[U8]) -> I64 {
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		let b0 = data[i] as I64
+		if b0 < 0x80 {
+			i += 1
+		} else if b0 >= 0xC2 && b0 <= 0xDF {
+			if i + 1 >= n { return i }
+			let b1 = data[i + 1] as I64
+			if b1 & 0xC0 != 0x80 { return i }
+			i += 2
+		} else if b0 >= 0xE0 && b0 <= 0xEF {
+			if i + 2 >= n { return i }
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			if b2 & 0xC0 != 0x80 { return i }
+			if b0 == 0xE0 {
+				if b1 < 0xA0 || b1 > 0xBF { return i }
+			} else if b0 == 0xED {
+				if b1 < 0x80 || b1 > 0x9F { return i }
+			} else if b1 & 0xC0 != 0x80 {
+				return i
+			}
+			i += 3
+		} else if b0 >= 0xF0 && b0 <= 0xF4 {
+			if i + 3 >= n { return i }
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			let b3 = data[i + 3] as I64
+			if b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 { return i }
+			if b0 == 0xF0 {
+				if b1 < 0x90 || b1 > 0xBF { return i }
+			} else if b0 == 0xF4 {
+				if b1 < 0x80 || b1 > 0x8F { return i }
+			} else if b1 & 0xC0 != 0x80 {
+				return i
+			}
+			i += 4
+		} else {
+			return i
+		}
+	}
+	i
+}

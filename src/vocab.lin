@@ -1,0 +1,361 @@
+//! `.tiktoken` text vocabulary parser, `.ltok` compact binary cache parser,
+//! official `cl100k_base` / `o200k_base` special-token tables, and the built-in
+//! deterministic 4096-entry `PresetMini` vocabulary.
+
+/// One parsed vocabulary entry: raw token bytes and its rank/id.
+pub struct TokenEntry {
+	pub bytes: List[U8]
+	pub rank: U32
+}
+
+/// Encoder construction config: pre-tokenizer rule set plus special-token table.
+pub struct EncoderConfig {
+	pub preTokenizer: PreTokenizerKind
+	pub specialTokens: List[SpecialToken]
+}
+
+/// Official `cl100k_base` special-token table (GPT-4 / text-embedding-3).
+pub fun Cl100kSpecialTokens() -> List[SpecialToken] {
+	let out: List[SpecialToken] = []
+	out.Push(SpecialToken.New("<|endoftext|>", 100257 as U32))
+	out.Push(SpecialToken.New("<|fim_prefix|>", 100258 as U32))
+	out.Push(SpecialToken.New("<|fim_middle|>", 100259 as U32))
+	out.Push(SpecialToken.New("<|fim_suffix|>", 100260 as U32))
+	out.Push(SpecialToken.New("<|endofprompt|>", 100276 as U32))
+	out
+}
+
+/// Official `o200k_base` special-token table (GPT-4o / o1 / o3).
+pub fun O200kSpecialTokens() -> List[SpecialToken] {
+	let out: List[SpecialToken] = []
+	out.Push(SpecialToken.New("<|endoftext|>", 199999 as U32))
+	out.Push(SpecialToken.New("<|endofprompt|>", 200018 as U32))
+	out
+}
+
+/// Returns the complete `cl100k_base` encoder configuration.
+pub fun Cl100kConfig() -> EncoderConfig {
+	EncoderConfig{ preTokenizer: .Cl100k; specialTokens: Cl100kSpecialTokens() }
+}
+
+/// Returns the complete `o200k_base` encoder configuration.
+pub fun O200kConfig() -> EncoderConfig {
+	EncoderConfig{ preTokenizer: .O200k; specialTokens: O200kSpecialTokens() }
+}
+
+@NoGC
+fun B64Val(b: U8) -> I64 {
+	if b >= b'A' && b <= b'Z' { return (b - b'A') as I64 }
+	if b >= b'a' && b <= b'z' { return (b - b'a') as I64 + 26 }
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 + 52 }
+	if b == b'+' { return 62 }
+	if b == b'/' { return 63 }
+	-1
+}
+
+/// Strict standard Base64 decoder for `.tiktoken` token fields.
+///
+/// Rejects whitespace, invalid characters, misplaced/misplaced padding, and
+/// non-zero trailing bits.
+fun DecodeBase64Strict(s: String) -> List[U8] ! TiktokenError {
+	let n = s.Len()
+	if n == 0 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: empty base64 token"))
+	}
+	var pad: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b'=' {
+			pad += 1
+		} else if pad > 0 {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: misplaced base64 padding"))
+		} else if B64Val(b) < 0 {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: invalid base64 character"))
+		}
+		i += 1
+	}
+	if pad > 2 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: excessive base64 padding"))
+	}
+	if pad > 0 && n % 4 != 0 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: invalid padded base64 length"))
+	}
+	if n % 4 == 1 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: invalid base64 length"))
+	}
+	let out = List[U8].WithCapacity(n * 3 / 4)
+	var buf: I64 = 0
+	var bits: I64 = 0
+	i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b'=' { break }
+		let v = B64Val(b)
+		buf = buf << 6 | v
+		bits += 6
+		if bits >= 8 {
+			bits -= 8
+			out.Push((buf >> bits & 255) as U8)
+		}
+		i += 1
+	}
+	if bits > 0 {
+		let mask = (1 << bits) - 1
+		if buf & mask != 0 {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: non-canonical base64 trailing bits"))
+		}
+	}
+	.Ok(out)
+}
+
+fun ParseRankDigits(s: String, start: I64, endExclusive: I64, maxRankExclusive: I64) -> U32 ! TiktokenError {
+	if start >= endExclusive {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: missing rank"))
+	}
+	var acc: I64 = 0
+	var i: I64 = start
+	for i < endExclusive {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: invalid rank digit"))
+		}
+		let d = (b - b'0') as I64
+		if acc > (maxRankExclusive - d) / 10 {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: rank exceeds maxVocabEntries"))
+		}
+		acc = acc * 10 + d
+		if acc >= maxRankExclusive {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: rank exceeds maxVocabEntries"))
+		}
+		i += 1
+	}
+	.Ok(acc as U32)
+}
+
+/// Parses standard `.tiktoken` text lines (`<base64_token> <rank>`) into entries.
+pub fun ParseTiktokenEntries(data: Slice[U8], limits: TiktokenLimits) -> List[TokenEntry] ! TiktokenError {
+	if data.Len() > limits.maxInputBytes {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: vocab data exceeds maxInputBytes"))
+	}
+	let entries: List[TokenEntry] = []
+	let seenRanks: Map[U32, Bool] = Map.New()
+	let seenTokens: Map[String, Bool] = Map.New()
+	var pos: I64 = 0
+	let n = data.Len()
+	for pos < n {
+		var lineEnd = pos
+		for lineEnd < n && data[lineEnd] != b'\n' {
+			lineEnd += 1
+		}
+		var contentEnd = lineEnd
+		if contentEnd > pos && data[contentEnd - 1] == b'\r' {
+			contentEnd -= 1
+		}
+		if contentEnd <= pos {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: empty vocabulary line"))
+		}
+		let lineSlice = data[pos..contentEnd]
+		let line = String.FromBytes(lineSlice)
+		var sep: I64 = -1
+		var j: I64 = 0
+		for j < line.Len() {
+			if line.ByteAt(j) == b' ' {
+				sep = j
+				break
+			}
+			j += 1
+		}
+		if sep <= 0 || sep + 1 >= line.Len() {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: malformed line (expected '<base64> <rank>')"))
+		}
+		let b64 = line.Slice(0, sep)
+		let rank = try ParseRankDigits(line, sep + 1, line.Len(), limits.maxVocabEntries)
+		if seenRanks.Has(rank) {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: duplicate rank"))
+		}
+		seenRanks.Set(rank, true)
+		let tokenBytes = try DecodeBase64Strict(b64)
+		if tokenBytes.Len() == 0 {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: empty decoded token"))
+		}
+		if tokenBytes.Len() > limits.maxTokenLength {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: token exceeds maxTokenLength"))
+		}
+		let tokenSlice = tokenBytes.AsSlice()
+		let tokenKey = String.FromBytes(tokenSlice)
+		if seenTokens.Has(tokenKey) {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: duplicate token"))
+		}
+		seenTokens.Set(tokenKey, true)
+		entries.Push(TokenEntry{ bytes: tokenBytes; rank: rank })
+		if entries.Len() > limits.maxVocabEntries {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: vocabulary exceeds maxVocabEntries"))
+		}
+		pos = lineEnd + 1
+	}
+	if entries.Len() == 0 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: empty vocabulary"))
+	}
+	.Ok(entries)
+}
+
+@NoGC
+fun ReadLtokU16(data: Slice[U8], pos: I64) -> I64 {
+	data[pos] as I64 | data[pos + 1] as I64 << 8
+}
+
+@NoGC
+fun ReadLtokU32(data: Slice[U8], pos: I64) -> I64 {
+	data[pos] as I64 | data[pos + 1] as I64 << 8 | data[pos + 2] as I64 << 16 | data[pos + 3] as I64 << 24
+}
+
+/// Parses a compact `.ltok` binary cache into vocabulary entries.
+///
+/// Layout (little-endian): magic `LTOK`, version `1`, flags `0`, reserved `0,0`,
+/// entry count `U32`, then per entry `rank U32`, `byteLen U16`, raw token bytes.
+pub fun ParseLtokEntries(data: Slice[U8], limits: TiktokenLimits) -> List[TokenEntry] ! TiktokenError {
+	if data.Len() > limits.maxInputBytes {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: .ltok data exceeds maxInputBytes"))
+	}
+	if data.Len() < 12 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: truncated .ltok header"))
+	}
+	if data[0] != b'L' || data[1] != b'T' || data[2] != b'O' || data[3] != b'K' {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: invalid .ltok magic"))
+	}
+	if data[4] != 1 as U8 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: unsupported .ltok version"))
+	}
+	if data[5] != 0 as U8 || data[6] != 0 as U8 || data[7] != 0 as U8 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: unsupported .ltok flags/reserved bytes"))
+	}
+	let count = ReadLtokU32(data, 8)
+	if count <= 0 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: empty .ltok vocabulary"))
+	}
+	if count > limits.maxVocabEntries {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: .ltok entry count exceeds maxVocabEntries"))
+	}
+	let entries: List[TokenEntry] = []
+	let seenRanks: Map[U32, Bool] = Map.New()
+	let seenTokens: Map[String, Bool] = Map.New()
+	var pos: I64 = 12
+	var i: I64 = 0
+	for i < count {
+		if pos + 6 > data.Len() {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: truncated .ltok entry"))
+		}
+		let rankVal = ReadLtokU32(data, pos)
+		let len = ReadLtokU16(data, pos + 4)
+		pos += 6
+		if rankVal < 0 || rankVal >= limits.maxVocabEntries {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: .ltok rank exceeds maxVocabEntries"))
+		}
+		if len <= 0 {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: empty .ltok token"))
+		}
+		if len > limits.maxTokenLength {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: .ltok token exceeds maxTokenLength"))
+		}
+		if pos + len > data.Len() {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: truncated .ltok token bytes"))
+		}
+		let rank = rankVal as U32
+		if seenRanks.Has(rank) {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: duplicate .ltok rank"))
+		}
+		seenRanks.Set(rank, true)
+		let tokenBytes = List[U8].WithCapacity(len)
+		let raw = data[pos..pos + len]
+		tokenBytes.AppendSlice(raw)
+		pos += len
+		let tokenSlice = tokenBytes.AsSlice()
+		let tokenKey = String.FromBytes(tokenSlice)
+		if seenTokens.Has(tokenKey) {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: duplicate .ltok token"))
+		}
+		seenTokens.Set(tokenKey, true)
+		entries.Push(TokenEntry{ bytes: tokenBytes; rank: rank })
+		i += 1
+	}
+	if pos != data.Len() {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: trailing bytes in .ltok data"))
+	}
+	.Ok(entries)
+}
+
+fun AddPresetBytes(entries: List[TokenEntry], seen: Map[String, Bool], bytes: List[U8], limit: I64) -> Bool {
+	if entries.Len() >= limit { return false }
+	if bytes.Len() == 0 || bytes.Len() > 4096 { return false }
+	let sl = bytes.AsSlice()
+	let key = String.FromBytes(sl)
+	if seen.Has(key) { return false }
+	seen.Set(key, true)
+	entries.Push(TokenEntry{ bytes: bytes; rank: entries.Len() as U32 })
+	true
+}
+
+fun AddPresetString(entries: List[TokenEntry], seen: Map[String, Bool], s: String, limit: I64) -> Bool {
+	let sl = s.Bytes()
+	let bytes = List[U8].WithCapacity(sl.Len())
+	bytes.AppendSlice(sl)
+	AddPresetBytes(entries, seen, bytes, limit)
+}
+
+/// Builds the deterministic 4096-entry `PresetMini` vocabulary entries:
+/// 256 single bytes + high-frequency ASCII/UTF-8 roots + generated ASCII bigrams.
+pub fun PresetEntries() -> List[TokenEntry] {
+	const PRESET_SIZE: I64 = 4096
+	let entries: List[TokenEntry] = []
+	let seen: Map[String, Bool] = Map.New()
+	var b: I64 = 0
+	for b < 256 {
+		let one: List[U8] = [b as U8]
+		let sl = one.AsSlice()
+		let key = String.FromBytes(sl)
+		seen.Set(key, true)
+		entries.Push(TokenEntry{ bytes: one; rank: entries.Len() as U32 })
+		b += 1
+	}
+	let roots: List[String] = [" ", "  ", "    ", "\n", "\n\n", "\n\n\n", "\r\n", "\t", "  \n", "\n  ", "the", "and", "ing", "tion", "er", "re", "on", "at", "en", "nd", "ti", "es", "or", "te", "of", "ed", "is", "it", "al", "ar", "st", "to", "nt", "ng", "se", "ha", "as", "ou", "io", "le", "ve", "co", "me", "de", "hi", "ri", "ro", "ic", "ne", "ea", "ra", "ce", "li", "ch", "ll", "be", "ma", "si", "om", "ur", "ca", "el", "ta", "la", "ns", "di", "fo", "ho", "pe", "ec", "pr", "no", "ct", "us", "ac", "ot", "il", "tr", "ly", "nc", "et", "ut", "ss", "so", "rs", "un", "lo", "wa", "ge", "ie", "wh", "ee", "wi", "em", "ad", "ol", "rt", "po", "we", "na", "ul", "ni", "ts", "mo", "ow", "pa", "im", "mi", "ai", "sh", "ir", "su", "id", "os", "iv", "ia", "am", "fi", "ci", "vi", "pl", "ig", "tu", "ev", "ld", "ry", "mp", "fe", "bl", "ab", "gh", "ty", "op", "wo", "sa", "ay", "ex", "ke", "fr", "oo", "av", "ag", "if", "ap", "gr", "od", "bo", "sp", "rd", "do", "uc", "bu", "ei", "ov", "by", "rm", "ep", "tt", "oc", "fa", "ef", "cu", "rn", "sc", "gi", "da", "yo", "cr", "cl", "du", "ga", "qu", "ue", "ff", "ba", "ey", "ls", "va", "um", "pp", "ua", "up", "lu", "go", "ht", "ru", "ug", "ds", "lt", "pi", "rc", "rr", "eg", "au", "ck", "ew", "mu", "br", "bi", "pt", "ak", "ki", "hello", "world", "token", "encode", "decode", "tiktoken", "prompt", "model", "test", "data", "text", "code", "bench", "sample", "repeat", "aaaa", "bbbb", "xxxx", "zzzz", "    ", "        ", "===", "---", "***", "...", "!!!", "???", "()", "{}", "[]", "() ", " => ", "::", "->", "=>", "!=", "==", "<=", ">=", "&&", "||", "//", "/*", "*/", "```", "\"\"\"", "''", "``", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "123", "100", "2024", "2025", "2026", "你", "好", "你好", "的", "一", "是", "不", "了", "在", "人", "有", "我", "他", "这", "中", "大", "来", "上", "国", "个", "到", "说", "们", "为", "子", "和", "你", "地", "出", "道", "也", "时", "年", "得", "就", "那", "要", "下", "以", "生", "会", "自", "着", "去", "之", "过", "家", "学", "对", "可", "她", "里", "后", "小", "么", "心", "多", "天", "而", "能", "都", "然", "没", "日", "于", "起", "还", "发", "成", "事", "只", "作", "当", "世界", "中文", "文本", "测试", "编码", "解码", "模型", "提示词", "日本語", "日本", "語", "こんにちは", "ありがとう", "テスト", "文字", "東京", "の", "に", "は", "を", "た", "が", "で", "て", "と", "し", "れ", "さ", "ある", "한", "글", "한글", "테스트", "안녕하세요", "문자", "인코딩", "😀", "😁", "😂", "🤖", "🚀", "🔥", "✨", "❤️", "👍", "🎉", "🌍", "📦", "，", "。", "！", "？", "：", "；", "、", "（", "）", "「", "」", "α", "β", "γ", "Α", "Β", "Γ", "привет", "мир", "тест", "سلام", "مرحبا"]
+	var ri: I64 = 0
+	for ri < roots.Len() {
+		_ = AddPresetString(entries, seen, roots[ri], PRESET_SIZE)
+		ri += 1
+	}
+	let alphabet = " etaoinshrdlucmfwypvbgkjqxzETAOINSHRDLUCMFWYPVBGKJQXZ0123456789.,!?;:'\"()[]{}-_/\\\n\t"
+	let ab = alphabet.Bytes()
+	let an = ab.Len()
+	var i: I64 = 0
+	for i < an {
+		var j: I64 = 0
+		for j < an {
+			if entries.Len() >= PRESET_SIZE { break }
+			let pair: List[U8] = [ab[i], ab[j]]
+			_ = AddPresetBytes(entries, seen, pair, PRESET_SIZE)
+			j += 1
+		}
+		if entries.Len() >= PRESET_SIZE { break }
+		i += 1
+	}
+	// Deterministic fallback if roots/pairs somehow did not fill the budget.
+	var a: I64 = 0
+	for a < an {
+		var c: I64 = 0
+		for c < an {
+			var d: I64 = 0
+			for d < an {
+				if entries.Len() >= PRESET_SIZE { break }
+				let tri: List[U8] = [ab[a], ab[c], ab[d]]
+				_ = AddPresetBytes(entries, seen, tri, PRESET_SIZE)
+				d += 1
+			}
+			if entries.Len() >= PRESET_SIZE { break }
+			c += 1
+		}
+		if entries.Len() >= PRESET_SIZE { break }
+		a += 1
+	}
+	entries
+}

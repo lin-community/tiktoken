@@ -1,0 +1,127 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchPreset() -> BpeEncoder {
+	match PresetMini() {
+		.Ok(e) => e
+		.Err(e) => panic ("bench PresetMini failed: " + e.ToString())
+	}
+}
+
+fun BenchMixed64KB() -> String {
+	let target: I64 = 65536
+	let segs: List[String] = ["func encode(text: String) -> List[U32] { /* pure-lin tiktoken benchmark */ return bpe(text) }\n", "用户提示词：请用中文解释 BPE 分词与 Unicode 预分词规则。1234567\n", "日本語のテキストと絵文字 😀🚀🔥 を混ぜたサンプルです。\n", "let counts = [10, 20, 30, 40, 50]; don't stop — it's fast!\n", "0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ !?.,;:()[]{}"]
+	let sb = StringBuilder.New()
+	var si: I64 = 0
+	for sb.Len() < target {
+		let seg = segs[si % segs.Len()]
+		if sb.Len() + seg.Len() > target { break }
+		sb.Append(seg)
+		si += 1
+	}
+	let rem = target - sb.Len()
+	var i: I64 = 0
+	for i < rem {
+		sb.AppendByte(b'x')
+		i += 1
+	}
+	sb.Build()
+}
+
+fun BenchRepeatedString(byteVal: U8, n: I64) -> String {
+	let buf = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		buf.Push(byteVal)
+		i += 1
+	}
+	let sl = buf.AsSlice()
+	String.FromBytes(sl)
+}
+
+@Bench
+fun BenchPreTokenize64KB(b: ^testing.Bench) {
+	let data = BenchMixed64KB()
+	let pieces: List[PieceSpan] = []
+	b.SetBytes(data.Len())
+	b.Iter(() => {
+		pieces.Clear()
+		PreTokenizeSpansInto(data.Bytes(), .Cl100k, pieces)
+		b.Keep(pieces.Len())
+	})
+}
+
+@Bench
+fun BenchEncode64KBText(b: ^testing.Bench) {
+	let enc = BenchPreset()
+	let data = BenchMixed64KB()
+	b.SetBytes(data.Len())
+	b.Iter(() => {
+		match enc.EncodeOrdinaryBytes(data.Bytes()) {
+			.Ok(toks) => {
+				b.Keep(toks.Len())
+				if toks.Len() > 0 {
+					b.Keep(toks[0])
+				}
+			}
+			.Err(_) => {
+				b.Keep(-1)
+			}
+		}
+	})
+}
+
+@Bench
+fun BenchDecode16kTokens(b: ^testing.Bench) {
+	let enc = BenchPreset()
+	let data = BenchMixed64KB()
+	let src = match enc.EncodeOrdinaryBytes(data.Bytes()) {
+		.Ok(toks) => toks
+		.Err(_) => panic "bench encode for decode failed"
+	}
+	if src.Len() == 0 {
+		panic "bench encode produced no tokens"
+	}
+	let tokens = List[U32].WithCapacity(16384)
+	var i: I64 = 0
+	for i < 16384 {
+		tokens.Push(src[i % src.Len()])
+		i += 1
+	}
+	let outBytes = match enc.DecodeBytes(tokens) {
+		.Ok(b) => b.Len()
+		.Err(_) => 0
+	}
+	b.SetBytes(outBytes)
+	b.Iter(() => {
+		match enc.DecodeBytes(tokens) {
+			.Ok(out) => {
+				b.Keep(out.Len())
+			}
+			.Err(_) => {
+				b.Keep(-1)
+			}
+		}
+	})
+}
+
+@Bench
+fun BenchEncode100kRepeatedBytes(b: ^testing.Bench) {
+	let enc = BenchPreset()
+	let data = BenchRepeatedString(b'a', 100000)
+	b.SetBytes(100000)
+	b.Iter(() => {
+		match enc.EncodeOrdinaryBytes(data.Bytes()) {
+			.Ok(toks) => {
+				b.Keep(toks.Len())
+				if toks.Len() > 0 {
+					b.Keep(toks[0])
+				}
+			}
+			.Err(_) => {
+				b.Keep(-1)
+			}
+		}
+	})
+}

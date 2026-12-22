@@ -1,0 +1,664 @@
+//! Public `BpeEncoder` API: vocabulary loading, encoding, decoding, truncation,
+//! `.ltok` cache serialization, and the built-in `PresetMini` preset.
+
+import std.fs
+
+/// A read-only BPE tokenizer compiled from a vocabulary and special-token table.
+///
+/// `BpeEncoder` is immutable after construction and safe to share across coroutines.
+struct EncoderData {
+	encoder: Map[String, U32]
+	decoder: List[List[U8]]
+	view: EncodeView
+	entryCount: I64
+	specialTokens: List[SpecialToken]
+	trie: SpecialTrie
+	preTokenizer: PreTokenizerKind
+	limits: TiktokenLimits
+}
+
+pub struct BpeEncoder {
+	data: ^EncoderData
+}
+
+fun BuildFromEntries(entries: List[TokenEntry], specialTokens: List[SpecialToken], kind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+	let count = entries.Len()
+	if count <= 0 {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: empty vocabulary"))
+	}
+	if count > limits.maxVocabEntries {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: vocabulary exceeds maxVocabEntries"))
+	}
+	var maxRank: I64 = -1
+	var maxTokenLenSeen: I64 = 0
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < count {
+		let e = entries[i]
+		let rankI = e.rank as I64
+		if rankI < 0 || rankI >= limits.maxVocabEntries {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: rank exceeds maxVocabEntries"))
+		}
+		if rankI > maxRank {
+			maxRank = rankI
+		}
+		let blen = e.bytes.Len()
+		if blen > maxTokenLenSeen {
+			maxTokenLenSeen = blen
+		}
+		if blen <= 0 {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: empty vocabulary token"))
+		}
+		if blen > limits.maxTokenLength {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: token exceeds maxTokenLength"))
+		}
+		totalBytes += blen
+		i += 1
+	}
+	let rankCount = maxRank + 1
+	let decoder: List[List[U8]] = List[List[U8]].WithCapacity(rankCount)
+	let meta: List[TokenMeta] = List[TokenMeta].WithCapacity(rankCount)
+	let empty: List[U8] = []
+	i = 0
+	for i < rankCount {
+		decoder.Push(empty)
+		meta.Push(TokenMeta{ offset: 0; len: 0; hash: 0 as U64 })
+		i += 1
+	}
+	let flatBytes: List[U8] = List[U8].WithCapacity(totalBytes)
+	let encoder: Map[String, U32] = Map.New()
+	let byteRanks: List[U32] = List[U32].WithCapacity(256)
+	var bi: I64 = 0
+	for bi < 256 {
+		byteRanks.Push(0xFFFFFFFF as U32)
+		bi += 1
+	}
+	i = 0
+	for i < count {
+		let e = entries[i]
+		let rankI = e.rank as I64
+		let oldMeta = meta[rankI]
+		if oldMeta.len != 0 {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: duplicate rank"))
+		}
+		let bytes = e.bytes
+		let sl = bytes.AsSlice()
+		let blen = sl.Len()
+		let key = String.FromBytes(sl)
+		if encoder.Has(key) {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: duplicate token"))
+		}
+		encoder.Set(key, e.rank)
+		let tok = List[U8].WithCapacity(blen)
+		tok.AppendSlice(sl)
+		decoder[rankI] = tok
+		let tokOff = flatBytes.Len() as I64
+		flatBytes.AppendSlice(sl)
+		let th = HashListSegment(flatBytes, tokOff, blen)
+		meta[rankI] = TokenMeta{ offset: tokOff as I32; len: blen as I32; hash: th }
+		if blen == 1 {
+			byteRanks[sl[0] as I64] = e.rank
+		}
+		i += 1
+	}
+	let powPrime: List[U64] = List[U64].WithCapacity(maxTokenLenSeen + 1)
+	powPrime.Push(1 as U64)
+	var pp: I64 = 1
+	for pp <= maxTokenLenSeen {
+		powPrime.Push(powPrime[pp - 1] * FNV_PRIME)
+		pp += 1
+	}
+	bi = 0
+	for bi < 256 {
+		if byteRanks[bi] == 0xFFFFFFFF as U32 {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: vocabulary is missing single-byte tokens"))
+		}
+		bi += 1
+	}
+	var slots: I64 = 16
+	for slots < count * 2 {
+		slots = slots * 2
+	}
+	let mask = slots - 1
+	let table: List[I32] = List[I32].WithCapacity(slots)
+	var si: I64 = 0
+	for si < slots {
+		table.Push(-1)
+		si += 1
+	}
+	i = 0
+	for i < count {
+		let rankI = entries[i].rank as I64
+		let m = meta[rankI]
+		let h = MixHash(m.hash)
+		var slot = (h & mask as U64) as I64
+		for table[slot] >= 0 {
+			slot = slot + 1 & mask
+		}
+		table[slot] = rankI as I32
+		i += 1
+	}
+
+	// Validate special tokens and build the flat trie.
+	if specialTokens.Len() > limits.maxVocabEntries {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: special token count exceeds maxVocabEntries"))
+	}
+	let seenText: Map[String, Bool] = Map.New()
+	let seenIds: Map[U32, Bool] = Map.New()
+	i = 0
+	for i < specialTokens.Len() {
+		let st = specialTokens[i]
+		let tb = st.text.Bytes()
+		if tb.Len() <= 0 {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: empty special token text"))
+		}
+		if tb.Len() > limits.maxTokenLength {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: special token exceeds maxTokenLength"))
+		}
+		let textKey = st.text
+		if seenText.Has(textKey) {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: duplicate special token text"))
+		}
+		seenText.Set(textKey, true)
+		if seenIds.Has(st.id) {
+			return .Err(TiktokenError.InvalidVocab("tiktoken: duplicate special token id"))
+		}
+		seenIds.Set(st.id, true)
+		let idI = st.id as I64
+		if idI >= 0 && idI < rankCount {
+			let im = meta[idI]
+			if im.len > 0 {
+				return .Err(TiktokenError.InvalidVocab("tiktoken: special token id collides with vocabulary rank"))
+			}
+		}
+		i += 1
+	}
+	let trie = BuildSpecialTrie(specialTokens)
+
+	let view = EncodeView{
+		byteRanks: byteRanks
+		meta: meta
+		powPrime: powPrime
+		flatBytes: flatBytes
+		table: table
+		tableSlots: slots
+		tableMask: mask
+		maxTokenLength: limits.maxTokenLength
+		maxOutputTokens: limits.maxOutputTokens
+		rankCount: rankCount
+	}
+	let data: ^EncoderData = box EncoderData{
+		encoder: encoder
+		decoder: decoder
+		view: view
+		entryCount: count
+		specialTokens: specialTokens
+		trie: trie
+		preTokenizer: kind
+		limits: limits
+	}
+	.Ok(BpeEncoder{ data: data })
+}
+
+fun AppendU16Le(out: List[U8], v: I64) {
+	out.Push((v & 0xFF) as U8)
+	out.Push((v >> 8 & 0xFF) as U8)
+}
+
+fun AppendU32Le(out: List[U8], v: I64) {
+	out.Push((v & 0xFF) as U8)
+	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push((v >> 16 & 0xFF) as U8)
+	out.Push((v >> 24 & 0xFF) as U8)
+}
+
+fun InitialOutputCapacity(enc: BpeEncoder, n: I64) -> I64 {
+	if n <= 0 { return 0 }
+	let cap = if n > (*enc.data).limits.maxOutputTokens { (*enc.data).limits.maxOutputTokens } else { n }
+	if cap <= 0 { return 0 }
+	if cap < 65536 {
+		cap
+	} else {
+		65536
+	}
+}
+
+fun EncodeOrdinaryRangeInto(enc: BpeEncoder, data: Slice[U8], start: I64, end: I64, out: List[U32]) -> Unit ! TiktokenError {
+	if end <= start { return .Ok(.()) }
+	let seg = data[start..end]
+	let segLen = seg.Len()
+	let v = (*enc.data).view
+	var pos: I64 = 0
+	for pos < segLen {
+		let rawEnd = NextPieceEnd(seg, pos, (*enc.data).preTokenizer)
+		var pe = if rawEnd <= pos { pos + 1 } else { rawEnd }
+		if pe > segLen {
+			pe = segLen
+		}
+		let piece = seg[pos..pe]
+		try EncodePieceInto(v, piece, out)
+		pos = pe
+	}
+	.Ok(.())
+}
+
+fun EncodeSpecialBytesCore(enc: BpeEncoder, data: Slice[U8], mode: SpecialTokenMode) -> List[U32] ! TiktokenError {
+	if data.Len() > (*enc.data).limits.maxInputBytes {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: input exceeds maxInputBytes"))
+	}
+	let specialCount = (*enc.data).specialTokens.Len()
+	let allowedFlags: List[Bool] = List[Bool].WithCapacity(specialCount)
+	var hasAllowSet = false
+	var fi: I64 = 0
+	for fi < specialCount {
+		allowedFlags.Push(false)
+		fi += 1
+	}
+	match mode {
+		.EncodeAsOrdinary => {
+			let out = List[U32].WithCapacity(InitialOutputCapacity(enc, data.Len()))
+			try EncodeOrdinaryRangeInto(enc, data, 0, data.Len(), out)
+			return .Ok(out)
+		}
+		.DisallowAll => {}
+		.AllowSet(allowed) => {
+			hasAllowSet = true
+			let allowedMap: Map[String, Bool] = Map.New()
+			var ai: I64 = 0
+			for ai < allowed.Len() {
+				allowedMap.Set(allowed[ai], true)
+				ai += 1
+			}
+			fi = 0
+			for fi < specialCount {
+				if allowedMap.Has((*enc.data).specialTokens[fi].text) {
+					allowedFlags[fi] = true
+				}
+				fi += 1
+			}
+		}
+	}
+	let out = List[U32].WithCapacity(InitialOutputCapacity(enc, data.Len()))
+	if specialCount == 0 {
+		try EncodeOrdinaryRangeInto(enc, data, 0, data.Len(), out)
+		return .Ok(out)
+	}
+	let n = data.Len()
+	var pos: I64 = 0
+	var segStart: I64 = 0
+	for pos < n {
+		if (*enc.data).trie.MayStart(data[pos]) {
+			let packed = (*enc.data).trie.MatchAt(data, pos)
+			if packed != 0 {
+				let idx = (packed >> 32) - 1
+				let mlen = packed & 0xFFFFFFFF
+				if idx >= 0 && idx < specialCount && mlen > 0 {
+					var allowed = false
+					if hasAllowSet && idx < allowedFlags.Len() {
+						allowed = allowedFlags[idx]
+					}
+					if !allowed {
+						return .Err(TiktokenError.DisallowedSpecialToken("tiktoken: disallowed special token in input"))
+					}
+					if pos > segStart {
+						try EncodeOrdinaryRangeInto(enc, data, segStart, pos, out)
+					}
+					if out.Len() >= (*enc.data).limits.maxOutputTokens {
+						return .Err(TiktokenError.LimitExceeded("tiktoken: output token budget exceeded"))
+					}
+					out.Push((*enc.data).specialTokens[idx].id)
+					pos += mlen
+					segStart = pos
+					continue
+				}
+			}
+		}
+		pos += 1
+	}
+	if segStart < n {
+		try EncodeOrdinaryRangeInto(enc, data, segStart, n, out)
+	}
+	.Ok(out)
+}
+
+def BpeEncoder {
+	/// Looks up an arbitrary byte slice in the flat open-addressing vocab table.
+	@NoGC
+	pub fun LookupBytes(self, bytes: Slice[U8]) -> ?U32 {
+		let v = (*self.data).view
+		LookupBytesIn(v, bytes)
+	}
+
+	/// Looks up the concatenation of two existing token ranks without allocating.
+	@NoGC
+	pub fun LookupPair(self, a: U32, b: U32) -> ?U32 {
+		let v = (*self.data).view
+		LookupPairIn(v, a, b)
+	}
+
+	/// Parses standard `.tiktoken` text bytes with default budgets.
+	pub fun FromTiktokenBytes(data: Slice[U8], specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind) -> BpeEncoder ! TiktokenError {
+		BpeEncoder.FromTiktokenBytesWithLimits(data, specialTokens, preTokenizerKind, TiktokenLimits.Default())
+	}
+
+	/// Parses standard `.tiktoken` text bytes with explicit safety budgets.
+	pub fun FromTiktokenBytesWithLimits(data: Slice[U8], specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+		let entries = try ParseTiktokenEntries(data, limits)
+		BuildFromEntries(entries, specialTokens, preTokenizerKind, limits)
+	}
+
+	/// Loads a `.tiktoken` text file from disk (requires `BuildTarget.HAS_FS`).
+	@When(BuildTarget.HAS_FS)
+	pub fun FromTiktokenFile(path: String, specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind) -> BpeEncoder ! TiktokenError {
+		BpeEncoder.FromTiktokenFileWithLimits(path, specialTokens, preTokenizerKind, TiktokenLimits.Default())
+	}
+
+	/// Loads a `.tiktoken` text file from disk with explicit budgets.
+	@When(BuildTarget.HAS_FS)
+	pub fun FromTiktokenFileWithLimits(path: String, specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+		let content = match fs.ReadText(path) {
+			.Ok(s) => s
+			.Err(_) => return .Err(TiktokenError.InvalidVocab("tiktoken: failed to read .tiktoken file"))
+		}
+		let bytes = content.Bytes()
+		BpeEncoder.FromTiktokenBytesWithLimits(bytes, specialTokens, preTokenizerKind, limits)
+	}
+
+	/// Parses a compact `.ltok` binary cache with default budgets.
+	pub fun FromLtokBytes(data: Slice[U8], specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind) -> BpeEncoder ! TiktokenError {
+		BpeEncoder.FromLtokBytesWithLimits(data, specialTokens, preTokenizerKind, TiktokenLimits.Default())
+	}
+
+	/// Parses a compact `.ltok` binary cache with explicit budgets.
+	pub fun FromLtokBytesWithLimits(data: Slice[U8], specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+		let entries = try ParseLtokEntries(data, limits)
+		BuildFromEntries(entries, specialTokens, preTokenizerKind, limits)
+	}
+
+	/// Loads a compact `.ltok` binary cache from disk.
+	@When(BuildTarget.HAS_FS)
+	pub fun FromLtokFile(path: String, specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind) -> BpeEncoder ! TiktokenError {
+		BpeEncoder.FromLtokFileWithLimits(path, specialTokens, preTokenizerKind, TiktokenLimits.Default())
+	}
+
+	/// Loads a compact `.ltok` binary cache from disk with explicit budgets.
+	@When(BuildTarget.HAS_FS)
+	pub fun FromLtokFileWithLimits(path: String, specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+		let content = match fs.ReadText(path) {
+			.Ok(s) => s
+			.Err(_) => return .Err(TiktokenError.InvalidVocab("tiktoken: failed to read .ltok file"))
+		}
+		let bytes = content.Bytes()
+		BpeEncoder.FromLtokBytesWithLimits(bytes, specialTokens, preTokenizerKind, limits)
+	}
+
+	/// Serializes this vocabulary into the compact `.ltok` binary cache format.
+	pub fun ToLtokBytes(self) -> List[U8] {
+		let v = (*self.data).view
+		let est = 12 + (*self.data).entryCount * 6 + v.flatBytes.Len()
+		let out = List[U8].WithCapacity(est)
+		out.Push(b'L')
+		out.Push(b'T')
+		out.Push(b'O')
+		out.Push(b'K')
+		out.Push(1 as U8)
+		out.Push(0 as U8)
+		out.Push(0 as U8)
+		out.Push(0 as U8)
+		AppendU32Le(out, (*self.data).entryCount)
+		var rank: I64 = 0
+		for rank < (*self.data).decoder.Len() {
+			let m = v.meta[rank]
+			let blen = m.len as I64
+			if blen > 0 {
+				AppendU32Le(out, rank)
+				AppendU16Le(out, blen)
+				let off = m.offset as I64
+				let part = v.flatBytes[off..off + blen]
+				out.AppendSlice(part)
+			}
+			rank += 1
+		}
+		out
+	}
+
+	/// Encodes `text` under the default `DisallowAll` special-token policy.
+	pub fun Encode(self, text: String) -> List[U32] ! TiktokenError {
+		let bytes = text.Bytes()
+		EncodeSpecialBytesCore(self, bytes, .DisallowAll)
+	}
+
+	/// Encodes `text` with all bytes treated as ordinary text (no special scanning).
+	pub fun EncodeOrdinary(self, text: String) -> List[U32] ! TiktokenError {
+		let bytes = text.Bytes()
+		self.EncodeOrdinaryBytes(bytes)
+	}
+
+	/// Encodes raw bytes with all bytes treated as ordinary text.
+	pub fun EncodeOrdinaryBytes(self, data: Slice[U8]) -> List[U32] ! TiktokenError {
+		if data.Len() > (*self.data).limits.maxInputBytes {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: input exceeds maxInputBytes"))
+		}
+		let out = List[U32].WithCapacity(InitialOutputCapacity(self, data.Len()))
+		try EncodeOrdinaryRangeInto(self, data, 0, data.Len(), out)
+		.Ok(out)
+	}
+
+	/// Encodes `text` with an explicit special-token policy.
+	pub fun EncodeWithSpecial(self, text: String, mode: SpecialTokenMode) -> List[U32] ! TiktokenError {
+		let bytes = text.Bytes()
+		EncodeSpecialBytesCore(self, bytes, mode)
+	}
+
+	/// Encodes raw bytes with an explicit special-token policy.
+	pub fun EncodeWithSpecialBytes(self, data: Slice[U8], mode: SpecialTokenMode) -> List[U32] ! TiktokenError {
+		EncodeSpecialBytesCore(self, data, mode)
+	}
+
+	/// Encodes a single pre-tokenized piece as ordinary bytes (useful for differential tests).
+	pub fun EncodePieceOrdinary(self, piece: Slice[U8]) -> List[U32] ! TiktokenError {
+		if piece.Len() > (*self.data).limits.maxInputBytes {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: piece exceeds maxInputBytes"))
+		}
+		let out = List[U32].WithCapacity(InitialOutputCapacity(self, piece.Len()))
+		let v = (*self.data).view
+		try EncodePieceInto(v, piece, out)
+		.Ok(out)
+	}
+
+	fun DecodeBytesRange(self, tokens: List[U32], count: I64) -> List[U8] ! TiktokenError {
+		if count < 0 || count > tokens.Len() {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: decode count out of range"))
+		}
+		if count > (*self.data).limits.maxOutputTokens {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: token count exceeds maxOutputTokens"))
+		}
+		let initial = if count < 4096 { count } else { 4096 }
+		let out = List[U8].WithCapacity(initial)
+		let v = (*self.data).view
+		let decoder = (*self.data).decoder
+		let specialTokens = (*self.data).specialTokens
+		let maxDecodedBytes = (*self.data).limits.maxInputBytes
+		var i: I64 = 0
+		for i < count {
+			let id = tokens[i]
+			let r = id as I64
+			var found = false
+			if r >= 0 && r < v.rankCount {
+				let rm = v.meta[r]
+				if rm.len > 0 {
+					let tok = decoder[r]
+					let ts = tok.AsSlice()
+					if out.Len() + ts.Len() > maxDecodedBytes {
+						return .Err(TiktokenError.LimitExceeded("tiktoken: decoded output exceeds maxInputBytes"))
+					}
+					out.AppendSlice(ts)
+					found = true
+				}
+			}
+			if !found {
+				var si: I64 = 0
+				for si < specialTokens.Len() {
+					if specialTokens[si].id == id {
+						let sb = specialTokens[si].text.Bytes()
+						if out.Len() + sb.Len() > maxDecodedBytes {
+							return .Err(TiktokenError.LimitExceeded("tiktoken: decoded output exceeds maxInputBytes"))
+						}
+						out.AppendSlice(sb)
+						found = true
+						break
+					}
+					si += 1
+				}
+			}
+			if !found {
+				return .Err(TiktokenError.UnknownTokenId("tiktoken: unknown token id"))
+			}
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	/// Decodes token ids to raw bytes (byte-exact for any vocabulary bytes).
+	pub fun DecodeBytes(self, tokens: List[U32]) -> List[U8] ! TiktokenError {
+		self.DecodeBytesRange(tokens, tokens.Len())
+	}
+
+	/// Decodes token ids to a UTF-8 `String`, returning `.InvalidUtf8` on malformed bytes.
+	pub fun Decode(self, tokens: List[U32]) -> String ! TiktokenError {
+		let bytes = match self.DecodeBytes(tokens) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let bs = bytes.AsSlice()
+		if !IsValidUtf8Bytes(bs) {
+			return .Err(TiktokenError.InvalidUtf8("tiktoken: decoded bytes are not valid UTF-8"))
+		}
+		.Ok(String.FromBytes(bs))
+	}
+
+	/// Encodes `text` under the default policy and returns the token count.
+	pub fun CountTokens(self, text: String) -> I64 ! TiktokenError {
+		let toks = try self.Encode(text)
+		.Ok(toks.Len())
+	}
+
+	/// Encodes `text` as ordinary text and returns the token count.
+	pub fun CountTokensOrdinary(self, text: String) -> I64 ! TiktokenError {
+		let toks = try self.EncodeOrdinary(text)
+		.Ok(toks.Len())
+	}
+
+	/// Truncates `text` to at most `maxTokens` tokens without splitting a UTF-8 code point.
+	pub fun TruncateToMaxTokens(self, text: String, maxTokens: I64) -> String ! TiktokenError {
+		if maxTokens < 0 {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: negative maxTokens"))
+		}
+		let toks = match self.Encode(text) {
+			.Ok(t) => t
+			.Err(e) => return .Err(e)
+		}
+		if toks.Len() <= maxTokens { return .Ok(text) }
+		let bytes = match self.DecodeBytesRange(toks, maxTokens) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let bs = bytes.AsSlice()
+		let validLen = ValidUtf8PrefixLen(bs)
+		let part = bs[0..validLen]
+		.Ok(String.FromBytes(part))
+	}
+
+	/// Looks up the rank of arbitrary token bytes, or `.None` if absent.
+	pub fun TokenRank(self, token: Slice[U8]) -> ?U32 {
+		self.LookupBytes(token)
+	}
+
+	/// Looks up the rank of a token `String`, or `.None` if absent.
+	pub fun TokenRankString(self, token: String) -> ?U32 {
+		let b = token.Bytes()
+		self.LookupBytes(b)
+	}
+
+	/// Looks up the rank of the concatenation of two token ranks.
+	pub fun PairRank(self, left: U32, right: U32) -> ?U32 {
+		self.LookupPair(left, right)
+	}
+
+	/// Returns a fresh copy of the bytes for a vocabulary rank or special token id.
+	pub fun TokenBytes(self, id: U32) -> ?List[U8] {
+		let v = (*self.data).view
+		let r = id as I64
+		if r >= 0 && r < v.rankCount {
+			let rm = v.meta[r]
+			if rm.len > 0 {
+				let src = (*self.data).decoder[r]
+				let sl = src.AsSlice()
+				let out = List[U8].WithCapacity(sl.Len())
+				out.AppendSlice(sl)
+				return .Some(out)
+			}
+		}
+		var si: I64 = 0
+		for si < (*self.data).specialTokens.Len() {
+			if (*self.data).specialTokens[si].id == id {
+				let sb = (*self.data).specialTokens[si].text.Bytes()
+				let out = List[U8].WithCapacity(sb.Len())
+				out.AppendSlice(sb)
+				return .Some(out)
+			}
+			si += 1
+		}
+		.None
+	}
+
+	/// Returns the number of vocabulary entries (excluding special tokens).
+	pub fun VocabSize(self) -> I64 {
+		(*self.data).entryCount
+	}
+
+	/// Returns the configured special-token table.
+	pub fun SpecialTokens(self) -> List[SpecialToken] {
+		(*self.data).specialTokens
+	}
+
+	/// Returns the configured pre-tokenizer rule set.
+	pub fun PreTokenizer(self) -> PreTokenizerKind {
+		(*self.data).preTokenizer
+	}
+
+	/// Returns the safety budgets used by this encoder.
+	pub fun Limits(self) -> TiktokenLimits {
+		(*self.data).limits
+	}
+}
+
+/// Builds the built-in deterministic 4096-entry `PresetMini` encoder.
+///
+/// Uses the `cl100k_base` pre-tokenizer rules and official `cl100k_base` special-token
+/// table so default special-token rejection works offline.
+pub fun PresetMini() -> BpeEncoder ! TiktokenError {
+	let cfg = Cl100kConfig()
+	BuildFromEntries(PresetEntries(), cfg.specialTokens, cfg.preTokenizer, TiktokenLimits.Default())
+}
+
+/// Builds a `PresetMini` encoder with an explicit pre-tokenizer and special-token table.
+pub fun PresetMiniWith(kind: PreTokenizerKind, specialTokens: List[SpecialToken]) -> BpeEncoder ! TiktokenError {
+	BuildFromEntries(PresetEntries(), specialTokens, kind, TiktokenLimits.Default())
+}
+
+/// Builds a `PresetMini` encoder from an `EncoderConfig`.
+pub fun PresetMiniWithConfig(cfg: EncoderConfig) -> BpeEncoder ! TiktokenError {
+	BuildFromEntries(PresetEntries(), cfg.specialTokens, cfg.preTokenizer, TiktokenLimits.Default())
+}
+
+/// Builds a `PresetMini` encoder with explicit pre-tokenizer, special tokens, and budgets.
+pub fun PresetMiniWithKindLimits(kind: PreTokenizerKind, specialTokens: List[SpecialToken], limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+	BuildFromEntries(PresetEntries(), specialTokens, kind, limits)
+}
+
+/// Builds a `PresetMini` encoder with the `cl100k_base` config and explicit budgets.
+pub fun PresetMiniWithLimits(limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+	let cfg = Cl100kConfig()
+	BuildFromEntries(PresetEntries(), cfg.specialTokens, cfg.preTokenizer, limits)
+}

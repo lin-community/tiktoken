@@ -1,0 +1,78 @@
+//! Structured error types for the `tiktoken` package.
+
+/// Classification of tokenizer failures.
+pub enum TiktokenErrorKind {
+	/// The `.tiktoken` / `.ltok` vocabulary data is malformed or inconsistent.
+	InvalidVocab
+	/// The input contains a special token that is not permitted by the active policy.
+	DisallowedSpecialToken
+	/// A token id passed to decode does not exist in the vocabulary or special table.
+	UnknownTokenId
+	/// Decoded bytes are not well-formed UTF-8 (strict `Decode` only).
+	InvalidUtf8
+	/// An input, vocabulary, token length, or output budget was exceeded.
+	LimitExceeded
+}
+
+def TiktokenErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidVocab => "invalid vocab"
+			.DisallowedSpecialToken => "disallowed special token"
+			.UnknownTokenId => "unknown token id"
+			.InvalidUtf8 => "invalid utf-8"
+			.LimitExceeded => "limit exceeded"
+		}
+	}
+}
+
+/// Unified structured error returned by all fallible `tiktoken` operations.
+pub struct TiktokenError {
+	pub kind: TiktokenErrorKind
+	pub message: String
+}
+
+def TiktokenError {
+	/// Creates an error with an explicit kind and message.
+	@NoGC
+	pub fun New(kind: TiktokenErrorKind, message: String) -> TiktokenError {
+		TiktokenError{ kind: kind; message: message }
+	}
+
+	/// Creates an `.InvalidVocab` error.
+	@NoGC
+	pub fun InvalidVocab(message: String) -> TiktokenError {
+		TiktokenError{ kind: .InvalidVocab; message: message }
+	}
+
+	/// Creates a `.DisallowedSpecialToken` error.
+	@NoGC
+	pub fun DisallowedSpecialToken(message: String) -> TiktokenError {
+		TiktokenError{ kind: .DisallowedSpecialToken; message: message }
+	}
+
+	/// Creates an `.UnknownTokenId` error.
+	@NoGC
+	pub fun UnknownTokenId(message: String) -> TiktokenError {
+		TiktokenError{ kind: .UnknownTokenId; message: message }
+	}
+
+	/// Creates an `.InvalidUtf8` error.
+	@NoGC
+	pub fun InvalidUtf8(message: String) -> TiktokenError {
+		TiktokenError{ kind: .InvalidUtf8; message: message }
+	}
+
+	/// Creates a `.LimitExceeded` error.
+	@NoGC
+	pub fun LimitExceeded(message: String) -> TiktokenError {
+		TiktokenError{ kind: .LimitExceeded; message: message }
+	}
+}
+
+def TiktokenError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.message
+	}
+}

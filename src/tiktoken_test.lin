@@ -1,0 +1,784 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.encoding
+import std.fs
+import std.path
+import std.testing
+import std.time
+
+fun MustPreset(t: ^testing.Test) -> BpeEncoder {
+	match PresetMini() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("PresetMini failed: " + e.ToString())
+			panic "PresetMini failed"
+		}
+	}
+}
+
+fun MustEncodeOrdinary(t: ^testing.Test, enc: BpeEncoder, s: String) -> List[U32] {
+	match enc.EncodeOrdinary(s) {
+		.Ok(toks) => toks
+		.Err(e) => {
+			t.Fail("EncodeOrdinary failed: " + e.ToString())
+			panic "EncodeOrdinary failed"
+		}
+	}
+}
+
+fun MustDecodeBytes(t: ^testing.Test, enc: BpeEncoder, toks: List[U32]) -> List[U8] {
+	match enc.DecodeBytes(toks) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("DecodeBytes failed: " + e.ToString())
+			panic "DecodeBytes failed"
+		}
+	}
+}
+
+fun AssertRoundtripBytes(t: ^testing.Test, enc: BpeEncoder, s: String) {
+	let toks = MustEncodeOrdinary(t, enc, s)
+	let dec = MustDecodeBytes(t, enc, toks)
+	let ds = dec.AsSlice()
+	let ss = s.Bytes()
+	t.Equal(ds.Len(), ss.Len())
+	t.Assert(ds == ss, "byte-exact roundtrip failed for input length " + I64ToString(ss.Len()))
+}
+
+fun AssertPieces(t: ^testing.Test, text: String, kind: PreTokenizerKind, expected: List[String]) {
+	let tb = text.Bytes()
+	let got = PreTokenizeToStrings(tb, kind)
+	if got.Len() != expected.Len() {
+		t.Fail("piece count mismatch for [" + text + "]: got " + I64ToString(got.Len()) + " expected " + I64ToString(expected.Len()))
+	}
+	var i: I64 = 0
+	for i < got.Len() {
+		t.Equal(got[i], expected[i], "piece mismatch at index " + I64ToString(i))
+		i += 1
+	}
+}
+
+fun LcgNext(state: U64) -> U64 {
+	state * 6364136223846793005 as U64 + 1442695040888963407 as U64
+}
+
+fun MakeRepeatedString(byteVal: U8, n: I64) -> String {
+	let buf = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		buf.Push(byteVal)
+		i += 1
+	}
+	let sl = buf.AsSlice()
+	String.FromBytes(sl)
+}
+
+fun MakeByteTokenTiktokenText(extraHi: Bool) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 256 {
+		let one: List[U8] = [i as U8]
+		let sl = one.AsSlice()
+		let s = String.FromBytes(sl)
+		let sbts = s.Bytes()
+		sb.Append(encoding.Base64Encode(sbts))
+		sb.Append(" ")
+		sb.Append(I64ToString(i))
+		sb.Append("\n")
+		i += 1
+	}
+	if extraHi {
+		// base64("hi") == "aGk="
+		sb.Append("aGk= 256\n")
+	}
+	sb.Build()
+}
+
+fun ExpectErrKind[T](t: ^testing.Test, res: T ! TiktokenError, kind: TiktokenErrorKind, label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected error kind " + kind.ToString() + " for " + label + ", got Ok")
+		.Err(e) => t.Equal(e.kind, kind, "wrong error kind for " + label)
+	}
+}
+
+@Test
+fun TestPreTokenizerRulesCl100kAndO200k(t: ^testing.Test) {
+	AssertPieces(t, "don't", .Cl100k, ["don", "'t"])
+	AssertPieces(t, "DON'T", .Cl100k, ["DON", "'T"])
+	AssertPieces(t, "it's we're they've I'm you'll he'd", .Cl100k, ["it", "'s", " we", "'re", " they", "'ve", " I", "'m", " you", "'ll", " he", "'d"])
+	AssertPieces(t, "1234567", .Cl100k, ["123", "456", "7"])
+	AssertPieces(t, "abc12345def", .Cl100k, ["abc", "123", "45", "def"])
+	AssertPieces(t, "   \n\n  ", .Cl100k, ["   \n\n", "  "])
+	AssertPieces(t, "  a", .Cl100k, [" ", " a"])
+	AssertPieces(t, "   a", .Cl100k, ["  ", " a"])
+	AssertPieces(t, "a  b", .Cl100k, ["a", " ", " b"])
+	AssertPieces(t, "hi!  world", .Cl100k, ["hi", "!", " ", " world"])
+	AssertPieces(t, "你好，世界", .Cl100k, ["你好", "，世界"])
+	AssertPieces(t, "你好， 世界", .Cl100k, ["你好", "，", " 世界"])
+	AssertPieces(t, "你好world123", .Cl100k, ["你好world", "123"])
+	AssertPieces(t, "a\r\nb", .Cl100k, ["a", "\r\n", "b"])
+	AssertPieces(t, "a\n\nb", .Cl100k, ["a", "\n\n", "b"])
+	AssertPieces(t, "  \n a", .Cl100k, ["  \n", " a"])
+	AssertPieces(t, "١٢٣٤", .Cl100k, ["١٢٣", "٤"])
+	AssertPieces(t, "!!!???", .Cl100k, ["!!!???"])
+	AssertPieces(t, "!!!\n\nx", .Cl100k, ["!!!\n\n", "x"])
+	AssertPieces(t, "'s", .Cl100k, ["'s"])
+	AssertPieces(t, "'re", .Cl100k, ["'re"])
+	AssertPieces(t, "x're", .Cl100k, ["x", "'re"])
+
+	AssertPieces(t, "don't", .O200k, ["don't"])
+	AssertPieces(t, "it's", .O200k, ["it's"])
+	AssertPieces(t, "don't stop", .O200k, ["don't", " stop"])
+	AssertPieces(t, "1234567", .O200k, ["123", "456", "7"])
+	AssertPieces(t, "!!!\n\nx", .O200k, ["!!!\n\n", "x"])
+	AssertPieces(t, "   \n\n  ", .O200k, ["   \n\n", "  "])
+	AssertPieces(t, "你好，世界", .O200k, ["你好", "，世界"])
+
+	AssertPieces(t, "abc", .ByteOnly, ["a", "b", "c"])
+	let cjk = "你好"
+	let cjkPieces = PreTokenizeToStrings(cjk.Bytes(), .ByteOnly)
+	t.Equal(cjkPieces.Len(), 6)
+}
+
+@Test
+fun TestPresetMiniRoundtripAsciiCjkJapaneseEmojiRandom(t: ^testing.Test) {
+	let enc = MustPreset(t)
+	t.Equal(enc.VocabSize(), 4096)
+	match enc.TokenRankString("a") {
+		.Some(r) => t.Equal(r, 97 as U32)
+		.None => t.Fail("single byte token 'a' missing")
+	}
+	match enc.TokenRankString("this-token-does-not-exist") {
+		.Some(_) => t.Fail("unexpected token rank hit")
+		.None => {}
+	}
+	AssertRoundtripBytes(t, enc, "")
+	AssertRoundtripBytes(t, enc, "Hello, world! 12345\n\t")
+	AssertRoundtripBytes(t, enc, "你好，世界！中文测试。")
+	AssertRoundtripBytes(t, enc, "こんにちは世界、日本語テスト。")
+	AssertRoundtripBytes(t, enc, "😀🚀🔥✨❤️👍")
+	AssertRoundtripBytes(t, enc, "mixed 中文 + English 12345\n😀🚀 done!")
+	// Random bytes including every possible byte value.
+	let raw = List[U8].WithCapacity(4096)
+	var state: U64 = 0x123456789ABCDEF0 as U64
+	var i: I64 = 0
+	for i < 256 {
+		raw.Push(i as U8)
+		i += 1
+	}
+	i = 0
+	for i < 3840 {
+		state = LcgNext(state)
+		raw.Push((state >> 33 & 0xFF as U64) as U8)
+		i += 1
+	}
+	let rawSlice = raw.AsSlice()
+	let rawString = String.FromBytes(rawSlice)
+	let toks = MustEncodeOrdinary(t, enc, rawString)
+	let dec = MustDecodeBytes(t, enc, toks)
+	let ds = dec.AsSlice()
+	t.Equal(ds.Len(), rawSlice.Len())
+	t.Assert(ds == rawSlice, "random byte roundtrip must be byte-exact")
+	let emptyToks = MustEncodeOrdinary(t, enc, "")
+	t.Equal(emptyToks.Len(), 0)
+	let emptyDec = MustDecodeBytes(t, enc, emptyToks)
+	t.Equal(emptyDec.Len(), 0)
+}
+
+@Test
+fun TestCountTokensAndTruncateUtf8Safe(t: ^testing.Test) {
+	let enc = MustPreset(t)
+	let samples: List[String] = ["hello world", "你好世界😀🚀abc123", "don't stop\n\n1234567", ""]
+	var si: I64 = 0
+	for si < samples.Len() {
+		let s = samples[si]
+		let toks = match enc.Encode(s) {
+			.Ok(x) => x
+			.Err(e) => {
+				t.Fail("Encode failed: " + e.ToString())
+				panic "Encode failed"
+			}
+		}
+		let cnt = match enc.CountTokens(s) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail("CountTokens failed: " + e.ToString())
+				panic "CountTokens failed"
+			}
+		}
+		t.Equal(cnt, toks.Len())
+		let ordToks = MustEncodeOrdinary(t, enc, s)
+		let ordCnt = match enc.CountTokensOrdinary(s) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail("CountTokensOrdinary failed: " + e.ToString())
+				panic "CountTokensOrdinary failed"
+			}
+		}
+		t.Equal(ordCnt, ordToks.Len())
+		si += 1
+	}
+	let text = "你好世界😀🚀abc123"
+	let allToks = MustEncodeOrdinary(t, enc, text)
+	let total = allToks.Len()
+	t.Assert(total > 2)
+	var limit: I64 = 0
+	for limit <= total + 2 {
+		let truncated = match enc.TruncateToMaxTokens(text, limit) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail("TruncateToMaxTokens failed: " + e.ToString())
+				panic "Truncate failed"
+			}
+		}
+		let tb = truncated.Bytes()
+		t.Assert(IsValidUtf8Bytes(tb), "truncated string must be valid UTF-8 at limit " + I64ToString(limit))
+		t.Assert(text.StartsWith(truncated), "truncated string must be a prefix at limit " + I64ToString(limit))
+		if limit == 0 {
+			t.Equal(truncated, "")
+		}
+		if limit >= total {
+			t.Equal(truncated, text)
+		}
+		limit += 1
+	}
+	ExpectErrKind(t, enc.TruncateToMaxTokens(text, -1), .LimitExceeded, "negative truncate limit")
+}
+
+fun NaiveBpeRef(enc: BpeEncoder, piece: Slice[U8]) -> List[U32] {
+	let ranks = List[U32].WithCapacity(piece.Len())
+	var i: I64 = 0
+	for i < piece.Len() {
+		let one: List[U8] = [piece[i]]
+		let sl = one.AsSlice()
+		match enc.TokenRank(sl) {
+			.Some(r) => ranks.Push(r)
+			.None => ranks.Push(0xFFFFFFFF as U32)
+		}
+		i += 1
+	}
+	for ranks.Len() > 1 {
+		var bestRank: I64 = 0x7FFFFFFF
+		var bestIdx: I64 = -1
+		var j: I64 = 0
+		for j < ranks.Len() - 1 {
+			match enc.PairRank(ranks[j], ranks[j + 1]) {
+				.Some(r) => {
+					if r as I64 < bestRank {
+						bestRank = r as I64
+						bestIdx = j
+					}
+				}
+				.None => {}
+			}
+			j += 1
+		}
+		if bestIdx < 0 { break }
+		ranks[bestIdx] = bestRank as U32
+		var k: I64 = bestIdx + 1
+		for k < ranks.Len() - 1 {
+			ranks[k] = ranks[k + 1]
+			k += 1
+		}
+		match ranks.Pop() {
+			.Some(_) => {}
+			.None => {}
+		}
+	}
+	ranks
+}
+
+fun MakeDiffPiece(mode: I64, len: I64, seed: U64) -> List[U8] {
+	let out = List[U8].WithCapacity(len)
+	let ascii = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,!?'\n\t"
+	let asciiBytes = ascii.Bytes()
+	let cjk = "你好世界中文测试日本語한글😀🚀"
+	let cjkBytes = cjk.Bytes()
+	var state = seed
+	var i: I64 = 0
+	for i < len {
+		state = LcgNext(state)
+		if mode == 0 {
+			out.Push(asciiBytes[((state >> 33) % asciiBytes.Len() as U64) as I64])
+		} else if mode == 1 {
+			out.Push(b'a')
+		} else if mode == 2 {
+			out.Push(cjkBytes[((state >> 33) % cjkBytes.Len() as U64) as I64])
+		} else if mode == 3 {
+			out.Push(((state >> 33) % 6 as U64 + 33 as U64) as U8)
+		} else {
+			out.Push((state >> 33 & 0xFF as U64) as U8)
+		}
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestDiffHeapBpeVsNaiveRef(t: ^testing.Test) {
+	let enc = MustPreset(t)
+	var shortCount: I64 = 0
+	var longCount: I64 = 0
+	var caseIdx: I64 = 0
+	for caseIdx < 300 {
+		let len = 1 + caseIdx * 37 % 256
+		let mode = caseIdx % 5
+		let pieceList = MakeDiffPiece(mode, len, 0x9E3779B97F4A7C15 as U64 ^ caseIdx as U64 * 2654435761 as U64)
+		let piece = pieceList.AsSlice()
+		if len <= 64 {
+			shortCount += 1
+		} else {
+			longCount += 1
+		}
+		let got = match enc.EncodePieceOrdinary(piece) {
+			.Ok(x) => x
+			.Err(e) => {
+				t.Fail("EncodePieceOrdinary failed: " + e.ToString())
+				panic "EncodePieceOrdinary failed"
+			}
+		}
+		let expected = NaiveBpeRef(enc, piece)
+		if got.Len() != expected.Len() {
+			t.Fail("diff length mismatch case " + I64ToString(caseIdx) + " len " + I64ToString(len) + " got " + I64ToString(got.Len()) + " expected " + I64ToString(expected.Len()))
+		}
+		var j: I64 = 0
+		for j < got.Len() {
+			if got[j] != expected[j] {
+				t.Fail("diff token mismatch case " + I64ToString(caseIdx) + " index " + I64ToString(j) + " got " + I64ToString(got[j] as I64) + " expected " + I64ToString(expected[j] as I64))
+				break
+			}
+			j += 1
+		}
+		caseIdx += 1
+	}
+	t.Assert(shortCount > 0, "diff test must cover short pieces")
+	t.Assert(longCount > 0, "diff test must cover long pieces")
+}
+
+@Test
+fun TestSpecialTokenPoliciesAndErrors(t: ^testing.Test) {
+	let enc = MustPreset(t)
+	let malicious = "hello <|endoftext|> world"
+	ExpectErrKind(t, enc.Encode(malicious), .DisallowedSpecialToken, "default DisallowAll")
+	ExpectErrKind(t, enc.Encode("<|fim_prefix|>abc"), .DisallowedSpecialToken, "default FIM prefix")
+	let ordinary = MustEncodeOrdinary(t, enc, malicious)
+	let ordinaryDec = MustDecodeBytes(t, enc, ordinary)
+	let ods = ordinaryDec.AsSlice()
+	let ms = malicious.Bytes()
+	t.Assert(ods == ms, "EncodeOrdinary must roundtrip special text bytes")
+	let ordMode = match enc.EncodeWithSpecial(malicious, .EncodeAsOrdinary) {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail("EncodeAsOrdinary failed: " + e.ToString())
+			panic "EncodeAsOrdinary failed"
+		}
+	}
+	t.Equal(ordMode.Len(), ordinary.Len())
+	let allowedList: List[String] = ["<|endoftext|>"]
+	let allowed = match enc.EncodeWithSpecial(malicious, .AllowSet(allowedList)) {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail("AllowSet encode failed: " + e.ToString())
+			panic "AllowSet failed"
+		}
+	}
+	var foundSpecial = false
+	var ti: I64 = 0
+	for ti < allowed.Len() {
+		if allowed[ti] == 100257 as U32 {
+			foundSpecial = true
+		}
+		ti += 1
+	}
+	t.Assert(foundSpecial, "allowed special token id must be emitted")
+	let allowedDec = MustDecodeBytes(t, enc, allowed)
+	let ads = allowedDec.AsSlice()
+	t.Assert(ads == ms, "AllowSet decode must roundtrip including special text")
+	ExpectErrKind(t, enc.EncodeWithSpecial("<|fim_prefix|>", .AllowSet(allowedList)), .DisallowedSpecialToken, "AllowSet rejects unlisted special")
+	let both: List[String] = ["<|endoftext|>", "<|fim_prefix|>"]
+	let bothText = "a<|endoftext|>b<|fim_prefix|>c"
+	let bothToks = match enc.EncodeWithSpecial(bothText, .AllowSet(both)) {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail("AllowSet both failed: " + e.ToString())
+			panic "AllowSet both failed"
+		}
+	}
+	let bothDec = MustDecodeBytes(t, enc, bothToks)
+	let bds = bothDec.AsSlice()
+	let bts = bothText.Bytes()
+	t.Assert(bds == bts, "AllowSet both must roundtrip")
+	// Unknown special-looking text is ordinary unless configured.
+	AssertRoundtripBytes(t, enc, "x <|unknown_special|> y")
+	// No special tokens configured: even official text is ordinary.
+	let noSpecials: List[SpecialToken] = []
+	let plain = match PresetMiniWith(.Cl100k, noSpecials) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("PresetMiniWith empty specials failed: " + e.ToString())
+			panic "PresetMiniWith failed"
+		}
+	}
+	let plainToks = match plain.Encode("<|endoftext|>") {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail("empty special table encode failed: " + e.ToString())
+			panic "empty special encode failed"
+		}
+	}
+	t.Assert(plainToks.Len() > 0, "empty special table must encode text")
+
+	// Duplicate / invalid special token configs.
+	let dupText: List[SpecialToken] = [SpecialToken.New("<|endoftext|>", 100257 as U32), SpecialToken.New("<|endoftext|>", 100258 as U32)]
+	ExpectErrKind(t, PresetMiniWith(.Cl100k, dupText), .InvalidVocab, "duplicate special text")
+	let dupId: List[SpecialToken] = [SpecialToken.New("<|a|>", 100257 as U32), SpecialToken.New("<|b|>", 100257 as U32)]
+	ExpectErrKind(t, PresetMiniWith(.Cl100k, dupId), .InvalidVocab, "duplicate special id")
+	let emptyText: List[SpecialToken] = [SpecialToken.New("", 100257 as U32)]
+	ExpectErrKind(t, PresetMiniWith(.Cl100k, emptyText), .InvalidVocab, "empty special text")
+	let collide: List[SpecialToken] = [SpecialToken.New("<|x|>", 0 as U32)]
+	ExpectErrKind(t, PresetMiniWith(.Cl100k, collide), .InvalidVocab, "special id collides with rank")
+}
+
+@Test
+fun TestMalformedVocabAndLtokErrors(t: ^testing.Test) {
+	let specs: List[SpecialToken] = []
+	let bad1 = "!!! 0\n"
+	let b1 = bad1.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytes(b1, specs, .Cl100k), .InvalidVocab, "invalid base64")
+	let bad2 = "QQ== -1\n"
+	let b2 = bad2.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytes(b2, specs, .Cl100k), .InvalidVocab, "negative rank")
+	let bad3 = "QQ== abc\n"
+	let b3 = bad3.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytes(b3, specs, .Cl100k), .InvalidVocab, "non-numeric rank")
+	let bad4 = "QQ== 1\nQR== 1\n"
+	let b4 = bad4.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytes(b4, specs, .Cl100k), .InvalidVocab, "duplicate rank")
+	let bad5 = "QQ== 1\nQQ== 2\n"
+	let b5 = bad5.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytes(b5, specs, .Cl100k), .InvalidVocab, "duplicate token")
+	let bad6 = "QQ=="
+	let b6 = bad6.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytes(b6, specs, .Cl100k), .InvalidVocab, "missing rank separator")
+	let bad7 = ""
+	let b7 = bad7.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytes(b7, specs, .Cl100k), .InvalidVocab, "empty vocab")
+	let bad8 = "\n"
+	let b8 = bad8.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytes(b8, specs, .Cl100k), .InvalidVocab, "blank line")
+	let bad9 = "QQ== 500000\n"
+	let b9 = bad9.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytes(b9, specs, .Cl100k), .LimitExceeded, "rank beyond maxVocabEntries")
+	let tiny = TiktokenLimits{
+		maxInputBytes: 1024
+		maxVocabEntries: 500000
+		maxTokenLength: 2
+		maxOutputTokens: 1000
+	}
+	let bad10 = "YWJj 0\n"
+	let b10 = bad10.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytesWithLimits(b10, specs, .Cl100k, tiny), .LimitExceeded, "token too long")
+	let smallData = TiktokenLimits{
+		maxInputBytes: 3
+		maxVocabEntries: 500000
+		maxTokenLength: 4096
+		maxOutputTokens: 1000
+	}
+	let bad11 = "QQ== 0\nQQ== 1\n"
+	let b11 = bad11.Bytes()
+	ExpectErrKind(t, BpeEncoder.FromTiktokenBytesWithLimits(b11, specs, .Cl100k, smallData), .LimitExceeded, "vocab data exceeds maxInputBytes")
+
+	// Valid .tiktoken parse and file load.
+	let text = MakeByteTokenTiktokenText(true)
+	let tb = text.Bytes()
+	let cfg = Cl100kConfig()
+	let enc = match BpeEncoder.FromTiktokenBytes(tb, cfg.specialTokens, cfg.preTokenizer) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("valid tiktoken parse failed: " + e.ToString())
+			panic "valid tiktoken parse failed"
+		}
+	}
+	t.Equal(enc.VocabSize(), 257)
+	let hiToks = MustEncodeOrdinary(t, enc, "hi")
+	t.Equal(hiToks.Len(), 1)
+	t.Equal(hiToks[0], 256 as U32)
+	AssertRoundtripBytes(t, enc, "hi there 你好 😀")
+
+	let dir = t.TempDir()
+	let filePath = path.Path.New(dir).Join("mini.tiktoken").ToString()
+	match fs.WriteText(filePath, text) {
+		.Ok(_) => {}
+		.Err(_) => t.Fail("failed to write temp tiktoken file")
+	}
+	let fileEnc = match BpeEncoder.FromTiktokenFile(filePath, cfg.specialTokens, cfg.preTokenizer) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("FromTiktokenFile failed: " + e.ToString())
+			panic "FromTiktokenFile failed"
+		}
+	}
+	t.Equal(fileEnc.VocabSize(), 257)
+	AssertRoundtripBytes(t, fileEnc, "hi there 你好 😀")
+	ExpectErrKind(t, BpeEncoder.FromTiktokenFile(path.Path.New(dir).Join("missing.tiktoken").ToString(), cfg.specialTokens, cfg.preTokenizer), .InvalidVocab, "missing tiktoken file")
+
+	// .ltok roundtrip and corruptions.
+	let preset = MustPreset(t)
+	let ltok = preset.ToLtokBytes()
+	let ls = ltok.AsSlice()
+	let ltokEnc = match BpeEncoder.FromLtokBytes(ls, cfg.specialTokens, cfg.preTokenizer) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("FromLtokBytes failed: " + e.ToString())
+			panic "FromLtokBytes failed"
+		}
+	}
+	t.Equal(ltokEnc.VocabSize(), 4096)
+	AssertRoundtripBytes(t, ltokEnc, "hello 你好 😀 1234567")
+	let ltokPath = path.Path.New(dir).Join("mini.ltok").ToString()
+	match fs.WriteBytes(ltokPath, ls) {
+		.Ok(_) => {}
+		.Err(_) => t.Fail("failed to write temp ltok file")
+	}
+	let ltokFileEnc = match BpeEncoder.FromLtokFile(ltokPath, cfg.specialTokens, cfg.preTokenizer) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("FromLtokFile failed: " + e.ToString())
+			panic "FromLtokFile failed"
+		}
+	}
+	t.Equal(ltokFileEnc.VocabSize(), 4096)
+
+	let badMagic: List[U8] = []
+	badMagic.AppendSlice(ls)
+	badMagic[0] = b'X'
+	let bm = badMagic.AsSlice()
+	ExpectErrKind(t, BpeEncoder.FromLtokBytes(bm, cfg.specialTokens, cfg.preTokenizer), .InvalidVocab, "bad ltok magic")
+	let badVer: List[U8] = []
+	badVer.AppendSlice(ls)
+	badVer[4] = 9 as U8
+	let bv = badVer.AsSlice()
+	ExpectErrKind(t, BpeEncoder.FromLtokBytes(bv, cfg.specialTokens, cfg.preTokenizer), .InvalidVocab, "bad ltok version")
+	let truncSlice = ls[0..20]
+	ExpectErrKind(t, BpeEncoder.FromLtokBytes(truncSlice, cfg.specialTokens, cfg.preTokenizer), .InvalidVocab, "truncated ltok")
+	let trailing: List[U8] = []
+	trailing.AppendSlice(ls)
+	trailing.Push(0 as U8)
+	let ts = trailing.AsSlice()
+	ExpectErrKind(t, BpeEncoder.FromLtokBytes(ts, cfg.specialTokens, cfg.preTokenizer), .InvalidVocab, "trailing ltok bytes")
+}
+
+@Test
+fun TestLimitsUnknownIdsAndInvalidUtf8(t: ^testing.Test) {
+	let cfg = Cl100kConfig()
+	let limitsIn = TiktokenLimits{
+		maxInputBytes: 8
+		maxVocabEntries: 500000
+		maxTokenLength: 4096
+		maxOutputTokens: 4000000
+	}
+	let encIn = match PresetMiniWithLimits(limitsIn) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("PresetMiniWithLimits failed: " + e.ToString())
+			panic "PresetMiniWithLimits failed"
+		}
+	}
+	ExpectErrKind(t, encIn.EncodeOrdinary("123456789"), .LimitExceeded, "input exceeds maxInputBytes")
+	let limitsOut = TiktokenLimits{
+		maxInputBytes: 16777216
+		maxVocabEntries: 500000
+		maxTokenLength: 4096
+		maxOutputTokens: 2
+	}
+	let encOut = match PresetMiniWithLimits(limitsOut) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("PresetMiniWithLimits out failed: " + e.ToString())
+			panic "PresetMiniWithLimits out failed"
+		}
+	}
+	ExpectErrKind(t, encOut.EncodeOrdinary("!!!!!!!!!!!!!!!!"), .LimitExceeded, "output tokens exceed maxOutputTokens")
+	let limitsDec = TiktokenLimits{
+		maxInputBytes: 16777216
+		maxVocabEntries: 500000
+		maxTokenLength: 4096
+		maxOutputTokens: 2
+	}
+	let encDec = match PresetMiniWithLimits(limitsDec) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("PresetMiniWithLimits dec failed: " + e.ToString())
+			panic "PresetMiniWithLimits dec failed"
+		}
+	}
+	let tooMany: List[U32] = [0 as U32, 1 as U32, 2 as U32]
+	ExpectErrKind(t, encDec.DecodeBytes(tooMany), .LimitExceeded, "decode tokens exceed maxOutputTokens")
+
+	let enc = MustPreset(t)
+	let unknown1: List[U32] = [999999 as U32]
+	ExpectErrKind(t, enc.DecodeBytes(unknown1), .UnknownTokenId, "unknown token id")
+	let unknown2: List[U32] = [4096 as U32]
+	ExpectErrKind(t, enc.DecodeBytes(unknown2), .UnknownTokenId, "rank 4096 absent")
+	let specialDec = MustDecodeBytes(t, enc, [100257 as U32])
+	let sds = specialDec.AsSlice()
+	let expectedSpecial = "<|endoftext|>"
+	let ess = expectedSpecial.Bytes()
+	t.Assert(sds == ess, "special token id must decode to special text")
+
+	// Invalid UTF-8 strict Decode vs byte-exact DecodeBytes.
+	let raw = List[U8].WithCapacity(1)
+	raw.Push(0xFF as U8)
+	let rs = raw.AsSlice()
+	let rawString = String.FromBytes(rs)
+	let rawToks = MustEncodeOrdinary(t, enc, rawString)
+	let rawDec = MustDecodeBytes(t, enc, rawToks)
+	let rds = rawDec.AsSlice()
+	t.Assert(rds == rs, "invalid UTF-8 bytes must still roundtrip via DecodeBytes")
+	ExpectErrKind(t, enc.Decode(rawToks), .InvalidUtf8, "strict Decode rejects invalid UTF-8")
+	// EncodePieceOrdinary limit check.
+	let nine = "123456789"
+	let ns = nine.Bytes()
+	ExpectErrKind(t, encIn.EncodePieceOrdinary(ns), .LimitExceeded, "piece exceeds maxInputBytes")
+	// Config sanity.
+	t.Equal(cfg.preTokenizer, .Cl100k)
+	let ocfg = O200kConfig()
+	t.Equal(ocfg.preTokenizer, .O200k)
+}
+
+fun TimeEncodeRepeated(enc: BpeEncoder, data: String, rounds: I64) -> struct(I64, I64) {
+	let db = data.Bytes()
+	let t0 = time.NowNanos()
+	var sink: I64 = 0
+	var i: I64 = 0
+	for i < rounds {
+		match enc.EncodeOrdinaryBytes(db) {
+			.Ok(toks) => {
+				sink += toks.Len()
+			}
+			.Err(_) => {
+				sink = -1
+			}
+		}
+		i += 1
+	}
+	let dt = time.NowNanos() - t0
+	.(sink, dt)
+}
+
+@Test
+fun TestScalingBpe10kVs100kRepeatedBytes(t: ^testing.Test) {
+	let enc = MustPreset(t)
+	let s10k = MakeRepeatedString(b'a', 10000)
+	let s100k = MakeRepeatedString(b'a', 100000)
+	// Warmup
+	let w10 = MustEncodeOrdinary(t, enc, s10k)
+	let w100 = MustEncodeOrdinary(t, enc, s100k)
+	t.Assert(w10.Len() > 0 && w100.Len() > w10.Len(), "repeated-byte token counts must grow with input")
+	let r10 = TimeEncodeRepeated(enc, s10k, 3)
+	let r100 = TimeEncodeRepeated(enc, s100k, 3)
+	let sink10 = r10.0
+	let dt10raw = r10.1
+	let sink100 = r100.0
+	let dt100 = r100.1
+	t.Assert(sink10 > 0 && sink100 > 0, "scaling encode sink must consume results")
+	let dt10 = if dt10raw < 1 { 1 } else { dt10raw }
+	t.Assert(dt100 <= dt10 * 20, "O(N log N) scaling violated: t(100k)=" + I64ToString(dt100) + "ns t(10k)=" + I64ToString(dt10raw) + "ns")
+}
+
+@Test
+fun TestStressEncodeDecode1MiBMixedUnicode(t: ^testing.Test) {
+	let enc = MustPreset(t)
+	let target: I64 = 1048576
+	let seg = "Hello, world! 你好世界！日本語テスト。😀🚀 1234567890 code: let x = 42;\n"
+	let sb = StringBuilder.New()
+	let segLen = seg.Len()
+	for sb.Len() + segLen <= target {
+		sb.Append(seg)
+	}
+	let rem = target - sb.Len()
+	var i: I64 = 0
+	for i < rem {
+		sb.AppendByte(b'x')
+		i += 1
+	}
+	let text = sb.Build()
+	t.Equal(text.Len(), target)
+	let tb = text.Bytes()
+	let toks = match enc.EncodeOrdinaryBytes(tb) {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail("1MiB encode failed: " + e.ToString())
+			panic "1MiB encode failed"
+		}
+	}
+	t.Assert(toks.Len() > 0, "1MiB encode produced no tokens")
+	let dec = match enc.DecodeBytes(toks) {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail("1MiB decode failed: " + e.ToString())
+			panic "1MiB decode failed"
+		}
+	}
+	let ds = dec.AsSlice()
+	t.Equal(ds.Len(), target)
+	t.Assert(ds == tb, "1MiB mixed unicode roundtrip must be byte-exact")
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentSharedEncoderRace(t: ^testing.Test) {
+	let enc = MustPreset(t)
+	let samples: List[String] = ["hello world 1234567", "你好世界😀🚀", "don't stop\n\nabc", "こんにちは日本語テスト", "random bytes: 😀 42"]
+	let workers: I64 = 8
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		tasks.Push(spawn {
+			var ok: I64 = 1
+			var iter: I64 = 0
+			for iter < 200 {
+				let idx = (iter + wid) % samples.Len()
+				let s = samples[idx]
+				match enc.EncodeOrdinary(s) {
+					.Ok(toks) => {
+						match enc.DecodeBytes(toks) {
+							.Ok(dec) => {
+								let ds = dec.AsSlice()
+								let ss = s.Bytes()
+								if ds != ss {
+									ok = 0
+								}
+							}
+							.Err(_) => {
+								ok = 0
+							}
+						}
+						match enc.CountTokensOrdinary(s) {
+							.Ok(c) => {
+								if c != toks.Len() {
+									ok = 0
+								}
+							}
+							.Err(_) => {
+								ok = 0
+							}
+						}
+					}
+					.Err(_) => {
+						ok = 0
+					}
+				}
+				iter += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	var passed: I64 = 0
+	for tk in tasks {
+		passed += tk.Join()
+	}
+	t.Equal(passed, workers)
+}

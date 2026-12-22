@@ -1,0 +1,409 @@
+//! BPE merge kernels: compact linear merge for short pieces (<= 64 bytes) and
+//! flat doubly-linked list + binary min-heap lazy-invalidation merge for long
+//! pieces (> 64 bytes), giving O(N log N) worst-case per piece.
+
+const FNV_PRIME: U64 = 1099511628211 as U64
+const SHORT_PIECE_MAX: I64 = 64
+
+/// Per-rank token metadata packed into one flat list entry.
+struct TokenMeta {
+	offset: I32
+	len: I32
+	hash: U64
+}
+
+/// Value snapshot of the hot vocabulary lookup tables (passed by value to keep
+/// `@NoGC` inner loops free of managed-pointer field reads).
+struct EncodeView {
+	byteRanks: List[U32]
+	meta: List[TokenMeta]
+	powPrime: List[U64]
+	flatBytes: List[U8]
+	table: List[I32]
+	tableSlots: I64
+	tableMask: I64
+	maxTokenLength: I64
+	maxOutputTokens: I64
+	rankCount: I64
+}
+
+@NoGC
+@Inline
+fun MixHash(h: U64) -> U64 {
+	var x = h
+	x = (x ^ x >> 33) * 0xff51afd7ed558ccd as U64
+	x = (x ^ x >> 33) * 0xc4ceb9fe1a85ec53 as U64
+	x ^ x >> 33
+}
+
+@NoGC
+@Inline
+fun HashListSegment(data: List[U8], off: I64, len: I64) -> U64 {
+	var h: U64 = 0 as U64
+	var i: I64 = 0
+	for i < len {
+		h = h * FNV_PRIME + data[off + i] as U64
+		i += 1
+	}
+	h
+}
+
+/// Looks up an arbitrary byte slice in the flat open-addressing vocab table.
+@NoGC
+@Inline
+fun LookupBytesIn(v: EncodeView, bytes: Slice[U8]) -> ?U32 {
+	let len = bytes.Len()
+	if len <= 0 || len > v.maxTokenLength { return .None }
+	var h: U64 = 0 as U64
+	var i: I64 = 0
+	for i < len {
+		h = h * FNV_PRIME + bytes[i] as U64
+		i += 1
+	}
+	let mixed = MixHash(h)
+	var slot: I64 = (mixed & v.tableMask as U64) as I64
+	var probes: I64 = 0
+	for probes < v.tableSlots {
+		let r = v.table[slot]
+		if r < 0 { return .None }
+		let rank = r as I64
+		let m = v.meta[rank]
+		if m.len as I64 == len {
+			let off = m.offset as I64
+			var ok = true
+			var j: I64 = 0
+			for j < len {
+				if v.flatBytes[off + j] != bytes[j] {
+					ok = false
+					break
+				}
+				j += 1
+			}
+			if ok { return .Some(r as U32) }
+		}
+		slot = slot + 1 & v.tableMask
+		probes += 1
+	}
+	.None
+}
+
+/// Looks up the concatenation of two existing token ranks without allocating.
+@NoGC
+@Inline
+fun LookupPairIn(v: EncodeView, a: U32, b: U32) -> ?U32 {
+	let ai = a as I64
+	let bi = b as I64
+	if ai < 0 || ai >= v.rankCount || bi < 0 || bi >= v.rankCount { return .None }
+	let am = v.meta[ai]
+	let bm = v.meta[bi]
+	let alen = am.len as I64
+	let blen = bm.len as I64
+	let total = alen + blen
+	if alen <= 0 || blen <= 0 || total > v.maxTokenLength { return .None }
+	let aoff = am.offset as I64
+	let boff = bm.offset as I64
+	let rawHash: U64 = am.hash * v.powPrime[blen] + bm.hash
+	let mixed = MixHash(rawHash)
+	var slot: I64 = (mixed & v.tableMask as U64) as I64
+	var probes: I64 = 0
+	for probes < v.tableSlots {
+		let r = v.table[slot]
+		if r < 0 { return .None }
+		let rank = r as I64
+		let rm = v.meta[rank]
+		if rm.len as I64 == total {
+			let off = rm.offset as I64
+			var ok = true
+			var j: I64 = 0
+			for j < alen {
+				if v.flatBytes[off + j] != v.flatBytes[aoff + j] {
+					ok = false
+					break
+				}
+				j += 1
+			}
+			if ok {
+				var k: I64 = 0
+				for k < blen {
+					if v.flatBytes[off + alen + k] != v.flatBytes[boff + k] {
+						ok = false
+						break
+					}
+					k += 1
+				}
+			}
+			if ok { return .Some(r as U32) }
+		}
+		slot = slot + 1 & v.tableMask
+		probes += 1
+	}
+	.None
+}
+
+@Inline
+fun HeapSiftDown(heap: List[U64], start: I64, len: I64) {
+	var i = start
+	var cur = heap[start]
+	for i < len {
+		let c0 = i * 4 + 1
+		if c0 >= len { break }
+		var smallest = c0
+		var best = heap[c0]
+		let cEnd = if c0 + 4 < len { c0 + 4 } else { len }
+		var c = c0 + 1
+		for c < cEnd {
+			let ck = heap[c]
+			if ck < best {
+				best = ck
+				smallest = c
+			}
+			c += 1
+		}
+		if cur <= best { break }
+		heap[i] = best
+		i = smallest
+	}
+	heap[i] = cur
+}
+
+@Inline
+fun HeapPush(heap: List[U64], key: U64) {
+	heap.Push(key)
+	var i = heap.Len() - 1
+	var cur = key
+	for i > 0 {
+		let parent = (i - 1) / 4
+		let pk = heap[parent]
+		if pk <= cur { break }
+		heap[i] = pk
+		i = parent
+	}
+	heap[i] = cur
+}
+
+fun Heapify(heap: List[U64]) {
+	let n = heap.Len()
+	if n <= 1 { return }
+	var i = (n - 2) / 4
+	for i >= 0 {
+		HeapSiftDown(heap, i, n)
+		i -= 1
+	}
+}
+
+@Inline
+fun HeapPop(heap: List[U64]) -> U64 {
+	let top = heap[0]
+	let n = heap.Len()
+	if n == 1 {
+		match heap.Pop() {
+			.Some(_) => {}
+			.None => {}
+		}
+		return top
+	}
+	let last = heap[n - 1]
+	match heap.Pop() {
+		.Some(_) => {}
+		.None => {}
+	}
+	heap[0] = last
+	HeapSiftDown(heap, 0, n - 1)
+	top
+}
+
+@NoGC
+@Inline
+fun PackHeapKey(rank: U32, leftIdx: I64) -> U64 {
+	rank as U64 << 32 | leftIdx as U64 & 0xFFFFFFFF as U64
+}
+
+@NoGC
+@Inline
+fun HeapKeyRank(key: U64) -> U32 {
+	(key >> 32) as U32
+}
+
+@NoGC
+@Inline
+fun HeapKeyLeft(key: U64) -> I64 {
+	(key & 0xFFFFFFFF as U64) as I64
+}
+
+/// Compact linear min-pair merge for short pieces (k <= 64) using stack arrays only.
+fun EncodePieceShort(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! TiktokenError {
+	let n = piece.Len()
+	var toks: Array[U32, 64] = Array.Zero()
+	var pairRanks: Array[U32, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < n {
+		toks[i] = v.byteRanks[piece[i] as I64]
+		i += 1
+	}
+	i = 0
+	for i < n - 1 {
+		match LookupPairIn(v, toks[i], toks[i + 1]) {
+			.Some(r) => {
+				pairRanks[i] = r
+			}
+			.None => {
+				pairRanks[i] = 0xFFFFFFFF as U32
+			}
+		}
+		i += 1
+	}
+	var count = n
+	for count > 1 {
+		var bestRank: U32 = 0xFFFFFFFF as U32
+		var bestIdx: I64 = -1
+		var j: I64 = 0
+		for j < count - 1 {
+			let pr = pairRanks[j]
+			if pr != 0xFFFFFFFF as U32 && pr < bestRank {
+				bestRank = pr
+				bestIdx = j
+			}
+			j += 1
+		}
+		if bestIdx < 0 { break }
+		toks[bestIdx] = bestRank
+		var k: I64 = bestIdx + 1
+		for k < count - 1 {
+			toks[k] = toks[k + 1]
+			k += 1
+		}
+		let newCount = count - 1
+		k = bestIdx + 1
+		for k < newCount - 1 {
+			pairRanks[k] = pairRanks[k + 1]
+			k += 1
+		}
+		if bestIdx > 0 {
+			match LookupPairIn(v, toks[bestIdx - 1], toks[bestIdx]) {
+				.Some(r) => {
+					pairRanks[bestIdx - 1] = r
+				}
+				.None => {
+					pairRanks[bestIdx - 1] = 0xFFFFFFFF as U32
+				}
+			}
+		}
+		if bestIdx < newCount - 1 {
+			match LookupPairIn(v, toks[bestIdx], toks[bestIdx + 1]) {
+				.Some(r) => {
+					pairRanks[bestIdx] = r
+				}
+				.None => {
+					pairRanks[bestIdx] = 0xFFFFFFFF as U32
+				}
+			}
+		}
+		count = newCount
+	}
+	if out.Len() + count > v.maxOutputTokens {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: output token budget exceeded"))
+	}
+	let arrSlice = toks.AsSlice()
+	let part = arrSlice[0..count]
+	out.AppendSlice(part)
+	.Ok(.())
+}
+
+/// O(N log N) merge for long pieces using a flat doubly-linked list + min-heap.
+fun EncodePieceLong(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! TiktokenError {
+	let n = piece.Len()
+	let prev = List[I32].WithCapacity(n)
+	let next = List[I32].WithCapacity(n)
+	let start = List[I32].WithCapacity(n)
+	let end = List[I32].WithCapacity(n)
+	let tokRank = List[U32].WithCapacity(n)
+	let pairRank = List[U32].WithCapacity(n)
+	let alive = List[Bool].WithCapacity(n)
+	let noPair: U32 = 0xFFFFFFFF as U32
+	var aliveCount = n
+	var i: I64 = 0
+	for i < n {
+		prev.Push((i - 1) as I32)
+		next.Push(if i + 1 < n { (i + 1) as I32 } else { -1 })
+		start.Push(i as I32)
+		end.Push((i + 1) as I32)
+		tokRank.Push(v.byteRanks[piece[i] as I64])
+		pairRank.Push(noPair)
+		alive.Push(true)
+		i += 1
+	}
+	let heap = List[U64].WithCapacity(n)
+	i = 0
+	for i < n - 1 {
+		match LookupPairIn(v, tokRank[i], tokRank[i + 1]) {
+			.Some(r) => {
+				pairRank[i] = r
+				heap.Push(PackHeapKey(r, i))
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	Heapify(heap)
+	for heap.Len() > 0 {
+		let key = HeapPop(heap)
+		let rank = HeapKeyRank(key)
+		let left = HeapKeyLeft(key)
+		if left < 0 || left >= n || !alive[left] { continue }
+		if pairRank[left] != rank { continue }
+		let right = next[left] as I64
+		if right < 0 || right >= n || !alive[right] { continue }
+		tokRank[left] = rank
+		end[left] = end[right]
+		alive[right] = false
+		pairRank[right] = noPair
+		aliveCount -= 1
+		let after = next[right]
+		next[left] = after
+		if after >= 0 {
+			prev[after as I64] = left as I32
+		}
+		let pl = prev[left] as I64
+		if pl >= 0 {
+			match LookupPairIn(v, tokRank[pl], tokRank[left]) {
+				.Some(r1) => {
+					pairRank[pl] = r1
+					HeapPush(heap, PackHeapKey(r1, pl))
+				}
+				.None => {
+					pairRank[pl] = noPair
+				}
+			}
+		}
+		let nr = next[left] as I64
+		if nr >= 0 {
+			match LookupPairIn(v, tokRank[left], tokRank[nr]) {
+				.Some(r2) => {
+					pairRank[left] = r2
+					HeapPush(heap, PackHeapKey(r2, left))
+				}
+				.None => {
+					pairRank[left] = noPair
+				}
+			}
+		} else {
+			pairRank[left] = noPair
+		}
+	}
+	if out.Len() + aliveCount > v.maxOutputTokens {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: output token budget exceeded"))
+	}
+	var idx: I64 = 0
+	for idx >= 0 {
+		out.Push(tokRank[idx])
+		idx = next[idx] as I64
+	}
+	.Ok(.())
+}
+
+/// Dispatches a single piece to the short or long BPE merge kernel.
+fun EncodePieceInto(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! TiktokenError {
+	if piece.Len() <= 0 { return .Ok(.()) }
+	if piece.Len() <= SHORT_PIECE_MAX { return EncodePieceShort(v, piece, out) }
+	EncodePieceLong(v, piece, out)
+}

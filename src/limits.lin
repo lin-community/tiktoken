@@ -1,0 +1,45 @@
+//! Pre-allocation budgets and tokenizer policy enums.
+
+/// Safety budgets checked before allocating tokenizer structures or output buffers.
+pub struct TiktokenLimits {
+	/// Maximum input byte length accepted by encode, decode output, and vocab loading (16 MiB).
+	pub maxInputBytes: I64 = 16777216
+	/// Maximum number of vocabulary entries and maximum accepted rank index (500k).
+	pub maxVocabEntries: I64 = 500000
+	/// Maximum byte length of a single vocabulary token (4096).
+	pub maxTokenLength: I64 = 4096
+	/// Maximum number of tokens produced by encode or consumed by decode (4M).
+	pub maxOutputTokens: I64 = 4000000
+}
+
+def TiktokenLimits {
+	/// Returns the default safety budgets.
+	pub fun Default() -> TiktokenLimits {
+		TiktokenLimits{
+			maxInputBytes: 16777216
+			maxVocabEntries: 500000
+			maxTokenLength: 4096
+			maxOutputTokens: 4000000
+		}
+	}
+}
+
+/// Policy controlling how special tokens in the input are treated.
+pub enum SpecialTokenMode {
+	/// Reject any configured special token in the input (default, prompt-injection safe).
+	DisallowAll
+	/// Treat only the listed special token texts as special; reject all other configured ones.
+	AllowSet(List[String])
+	/// Ignore the special token table and encode every byte as ordinary text.
+	EncodeAsOrdinary
+}
+
+/// Built-in pre-tokenizer rule sets.
+pub enum PreTokenizerKind {
+	/// OpenAI `cl100k_base` (GPT-4 / text-embedding-3) pre-tokenizer rules.
+	Cl100k
+	/// OpenAI `o200k_base` (GPT-4o / o1 / o3) pre-tokenizer rules.
+	O200k
+	/// Split every byte into its own piece (byte-level deterministic testing mode).
+	ByteOnly
+}

@@ -42,18 +42,18 @@ fun AssertRoundtripBytes(t: ^testing.Test, enc: BpeEncoder, s: String) {
 	let ds = dec.AsSlice()
 	let ss = s.Bytes()
 	t.Equal(ds.Len(), ss.Len())
-	t.Assert(ds == ss, "byte-exact roundtrip failed for input length " + I64ToString(ss.Len()))
+	t.Assert(ds == ss, "byte-exact roundtrip failed for input length " + ss.Len().ToString())
 }
 
 fun AssertPieces(t: ^testing.Test, text: String, kind: PreTokenizerKind, expected: List[String]) {
 	let tb = text.Bytes()
 	let got = PreTokenizeToStrings(tb, kind)
 	if got.Len() != expected.Len() {
-		t.Fail("piece count mismatch for [" + text + "]: got " + I64ToString(got.Len()) + " expected " + I64ToString(expected.Len()))
+		t.Fail("piece count mismatch for [" + text + "]: got " + got.Len().ToString() + " expected " + expected.Len().ToString())
 	}
 	var i: I64 = 0
 	for i < got.Len() {
-		t.Equal(got[i], expected[i], "piece mismatch at index " + I64ToString(i))
+		t.Equal(got[i], expected[i], "piece mismatch at index " + i.ToString())
 		i += 1
 	}
 }
@@ -83,7 +83,7 @@ fun MakeByteTokenTiktokenText(extraHi: Bool) -> String {
 		let sbts = s.Bytes()
 		sb.Append(encoding.Base64Encode(sbts))
 		sb.Append(" ")
-		sb.Append(I64ToString(i))
+		sb.Append(i.ToString())
 		sb.Append("\n")
 		i += 1
 	}
@@ -232,8 +232,8 @@ fun TestCountTokensAndTruncateUtf8Safe(t: ^testing.Test) {
 			}
 		}
 		let tb = truncated.Bytes()
-		t.Assert(IsValidUtf8Bytes(tb), "truncated string must be valid UTF-8 at limit " + I64ToString(limit))
-		t.Assert(text.StartsWith(truncated), "truncated string must be a prefix at limit " + I64ToString(limit))
+		t.Assert(IsValidUtf8Bytes(tb), "truncated string must be valid UTF-8 at limit " + limit.ToString())
+		t.Assert(text.StartsWith(truncated), "truncated string must be a prefix at limit " + limit.ToString())
 		if limit == 0 {
 			t.Equal(truncated, "")
 		}
@@ -339,12 +339,12 @@ fun TestDiffHeapBpeVsNaiveRef(t: ^testing.Test) {
 		}
 		let expected = NaiveBpeRef(enc, piece)
 		if got.Len() != expected.Len() {
-			t.Fail("diff length mismatch case " + I64ToString(caseIdx) + " len " + I64ToString(len) + " got " + I64ToString(got.Len()) + " expected " + I64ToString(expected.Len()))
+			t.Fail("diff length mismatch case " + caseIdx.ToString() + " len " + len.ToString() + " got " + got.Len().ToString() + " expected " + expected.Len().ToString())
 		}
 		var j: I64 = 0
 		for j < got.Len() {
 			if got[j] != expected[j] {
-				t.Fail("diff token mismatch case " + I64ToString(caseIdx) + " index " + I64ToString(j) + " got " + I64ToString(got[j] as I64) + " expected " + I64ToString(expected[j] as I64))
+				t.Fail("diff token mismatch case " + caseIdx.ToString() + " index " + j.ToString() + " got " + (got[j] as I64).ToString() + " expected " + (expected[j] as I64).ToString())
 				break
 			}
 			j += 1
@@ -683,7 +683,7 @@ fun TestScalingBpe10kVs100kRepeatedBytes(t: ^testing.Test) {
 	let dt100 = r100.1
 	t.Assert(sink10 > 0 && sink100 > 0, "scaling encode sink must consume results")
 	let dt10 = if dt10raw < 1 { 1 } else { dt10raw }
-	t.Assert(dt100 <= dt10 * 20, "O(N log N) scaling violated: t(100k)=" + I64ToString(dt100) + "ns t(10k)=" + I64ToString(dt10raw) + "ns")
+	t.Assert(dt100 <= dt10 * 20, "O(N log N) scaling violated: t(100k)=" + dt100.ToString() + "ns t(10k)=" + dt10raw.ToString() + "ns")
 }
 
 @Test

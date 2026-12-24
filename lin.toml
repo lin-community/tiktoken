@@ -1,6 +1,6 @@
 [package]
 name = "tiktoken"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin O(N log N) BPE tokenizer compatible with OpenAI cl100k_base and o200k_base (zero third-party dependencies)."

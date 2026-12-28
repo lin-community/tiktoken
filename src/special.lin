@@ -100,8 +100,12 @@ def SpecialTrie {
 	@NoGC
 	pub fun MatchAt(self, data: Slice[U8], pos: I64) -> I64 {
 		let n = data.Len()
-		if pos < 0 || pos >= n { return 0 }
-		if !self.firstByte[data[pos] as I64] { return 0 }
+		if pos < 0 || pos >= n {
+			return 0
+		}
+		if !self.firstByte[data[pos] as I64] {
+			return 0
+		}
 		var node: I64 = 0
 		var i: I64 = pos
 		var best: I64 = 0
@@ -117,12 +121,14 @@ def SpecialTrie {
 				}
 				e = self.edgeNext[ei] as I64
 			}
-			if nextNode < 0 { break }
+			if nextNode < 0 {
+				break
+			}
 			node = nextNode
 			let tok = self.nodeToken[node] as I64
 			if tok >= 0 {
 				let len = i - pos + 1
-				best = tok + 1 << 32 | len
+				best = ((tok + 1) << 32) | len
 			}
 			i += 1
 		}

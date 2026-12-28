@@ -23,29 +23,41 @@ pub struct BpeEncoder {
 
 fun AppendU16Le(out: List[U8], v: I64) {
 	out.Push((v & 0xFF) as U8)
-	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
 }
 
 fun AppendU32Le(out: List[U8], v: I64) {
 	out.Push((v & 0xFF) as U8)
-	out.Push((v >> 8 & 0xFF) as U8)
-	out.Push((v >> 16 & 0xFF) as U8)
-	out.Push((v >> 24 & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
+	out.Push(((v >> 16) & 0xFF) as U8)
+	out.Push(((v >> 24) & 0xFF) as U8)
 }
 
 fun InitialOutputCapacity(enc: BpeEncoder, n: I64) -> I64 {
-	if n <= 0 { return 0 }
-	let cap = if n > (*enc.data).limits.maxOutputTokens { (*enc.data).limits.maxOutputTokens } else { n }
-	if cap <= 0 { return 0 }
-	if cap < 65536 {
-		cap
-	} else {
-		65536
+	if n <= 0 {
+		return 0
 	}
+	let cap = if n > (*enc.data).limits.maxOutputTokens {
+		(*enc.data).limits.maxOutputTokens
+	} else {
+		n
+	}
+	if cap <= 0 {
+		return 0
+	}
+	if cap < 65536 { cap } else { 65536 }
 }
 
-fun EncodeOrdinaryRangeInto(enc: BpeEncoder, data: Slice[U8], start: I64, end: I64, out: List[U32]) -> Unit ! TiktokenError {
-	if end <= start { return .Ok(.()) }
+fun EncodeOrdinaryRangeInto(
+	enc: BpeEncoder,
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	out: List[U32],
+) -> Unit ! TiktokenError {
+	if end <= start {
+		return .Ok(.())
+	}
 	let seg = data[start..end]
 	let segLen = seg.Len()
 	let v = (*enc.data).view
@@ -158,25 +170,43 @@ def BpeEncoder {
 	}
 
 	/// Parses standard `.tiktoken` text bytes with default budgets.
-	pub fun FromTiktokenBytes(data: Slice[U8], specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind) -> BpeEncoder ! TiktokenError {
+	pub fun FromTiktokenBytes(
+		data: Slice[U8],
+		specialTokens: List[SpecialToken],
+		preTokenizerKind: PreTokenizerKind,
+	) -> BpeEncoder ! TiktokenError {
 		BpeEncoder.FromTiktokenBytesWithLimits(data, specialTokens, preTokenizerKind, TiktokenLimits.Default())
 	}
 
 	/// Parses standard `.tiktoken` text bytes with explicit safety budgets.
-	pub fun FromTiktokenBytesWithLimits(data: Slice[U8], specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+	pub fun FromTiktokenBytesWithLimits(
+		data: Slice[U8],
+		specialTokens: List[SpecialToken],
+		preTokenizerKind: PreTokenizerKind,
+		limits: TiktokenLimits,
+	) -> BpeEncoder ! TiktokenError {
 		let entries = try ParseTiktokenEntries(data, limits)
 		BuildFromEntries(entries, specialTokens, preTokenizerKind, limits)
 	}
 
 	/// Loads a `.tiktoken` text file from disk (requires `BuildTarget.HAS_FS`).
 	@When(BuildTarget.HAS_FS)
-	pub fun FromTiktokenFile(path: String, specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind) -> BpeEncoder ! TiktokenError {
+	pub fun FromTiktokenFile(
+		path: String,
+		specialTokens: List[SpecialToken],
+		preTokenizerKind: PreTokenizerKind,
+	) -> BpeEncoder ! TiktokenError {
 		BpeEncoder.FromTiktokenFileWithLimits(path, specialTokens, preTokenizerKind, TiktokenLimits.Default())
 	}
 
 	/// Loads a `.tiktoken` text file from disk with explicit budgets.
 	@When(BuildTarget.HAS_FS)
-	pub fun FromTiktokenFileWithLimits(path: String, specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+	pub fun FromTiktokenFileWithLimits(
+		path: String,
+		specialTokens: List[SpecialToken],
+		preTokenizerKind: PreTokenizerKind,
+		limits: TiktokenLimits,
+	) -> BpeEncoder ! TiktokenError {
 		let content = match fs.ReadText(path) {
 			.Ok(s) => s
 			.Err(_) => return .Err(TiktokenError.InvalidVocab("tiktoken: failed to read .tiktoken file"))
@@ -186,25 +216,43 @@ def BpeEncoder {
 	}
 
 	/// Parses a compact `.ltok` binary cache with default budgets.
-	pub fun FromLtokBytes(data: Slice[U8], specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind) -> BpeEncoder ! TiktokenError {
+	pub fun FromLtokBytes(
+		data: Slice[U8],
+		specialTokens: List[SpecialToken],
+		preTokenizerKind: PreTokenizerKind,
+	) -> BpeEncoder ! TiktokenError {
 		BpeEncoder.FromLtokBytesWithLimits(data, specialTokens, preTokenizerKind, TiktokenLimits.Default())
 	}
 
 	/// Parses a compact `.ltok` binary cache with explicit budgets.
-	pub fun FromLtokBytesWithLimits(data: Slice[U8], specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+	pub fun FromLtokBytesWithLimits(
+		data: Slice[U8],
+		specialTokens: List[SpecialToken],
+		preTokenizerKind: PreTokenizerKind,
+		limits: TiktokenLimits,
+	) -> BpeEncoder ! TiktokenError {
 		let entries = try ParseLtokEntries(data, limits)
 		BuildFromEntries(entries, specialTokens, preTokenizerKind, limits)
 	}
 
 	/// Loads a compact `.ltok` binary cache from disk.
 	@When(BuildTarget.HAS_FS)
-	pub fun FromLtokFile(path: String, specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind) -> BpeEncoder ! TiktokenError {
+	pub fun FromLtokFile(
+		path: String,
+		specialTokens: List[SpecialToken],
+		preTokenizerKind: PreTokenizerKind,
+	) -> BpeEncoder ! TiktokenError {
 		BpeEncoder.FromLtokFileWithLimits(path, specialTokens, preTokenizerKind, TiktokenLimits.Default())
 	}
 
 	/// Loads a compact `.ltok` binary cache from disk with explicit budgets.
 	@When(BuildTarget.HAS_FS)
-	pub fun FromLtokFileWithLimits(path: String, specialTokens: List[SpecialToken], preTokenizerKind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+	pub fun FromLtokFileWithLimits(
+		path: String,
+		specialTokens: List[SpecialToken],
+		preTokenizerKind: PreTokenizerKind,
+		limits: TiktokenLimits,
+	) -> BpeEncoder ! TiktokenError {
 		let content = match fs.ReadText(path) {
 			.Ok(s) => s
 			.Err(_) => return .Err(TiktokenError.InvalidVocab("tiktoken: failed to read .ltok file"))
@@ -379,7 +427,9 @@ def BpeEncoder {
 			.Ok(t) => t
 			.Err(e) => return .Err(e)
 		}
-		if toks.Len() <= maxTokens { return .Ok(text) }
+		if toks.Len() <= maxTokens {
+			return .Ok(text)
+		}
 		let bytes = match self.DecodeBytesRange(toks, maxTokens) {
 			.Ok(b) => b
 			.Err(e) => return .Err(e)

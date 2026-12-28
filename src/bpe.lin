@@ -31,9 +31,9 @@ struct EncodeView {
 @Inline
 fun MixHash(h: U64) -> U64 {
 	var x = h
-	x = (x ^ x >> 33) * 0xff51afd7ed558ccd as U64
-	x = (x ^ x >> 33) * 0xc4ceb9fe1a85ec53 as U64
-	x ^ x >> 33
+	x = (x ^ (x >> 33)) * 0xff51afd7ed558ccd as U64
+	x = (x ^ (x >> 33)) * 0xc4ceb9fe1a85ec53 as U64
+	x ^ (x >> 33)
 }
 
 @NoGC
@@ -53,7 +53,9 @@ fun HashListSegment(data: List[U8], off: I64, len: I64) -> U64 {
 @Inline
 fun LookupBytesIn(v: EncodeView, bytes: Slice[U8]) -> ?U32 {
 	let len = bytes.Len()
-	if len <= 0 || len > v.maxTokenLength { return .None }
+	if len <= 0 || len > v.maxTokenLength {
+		return .None
+	}
 	var h: U64 = 0 as U64
 	var i: I64 = 0
 	for i < len {
@@ -61,11 +63,13 @@ fun LookupBytesIn(v: EncodeView, bytes: Slice[U8]) -> ?U32 {
 		i += 1
 	}
 	let mixed = MixHash(h)
-	var slot: I64 = (mixed & v.tableMask as U64) as I64
+	var slot: I64 = (mixed & (v.tableMask as U64)) as I64
 	var probes: I64 = 0
 	for probes < v.tableSlots {
 		let r = v.table[slot]
-		if r < 0 { return .None }
+		if r < 0 {
+			return .None
+		}
 		let rank = r as I64
 		let m = v.meta[rank]
 		if m.len as I64 == len {
@@ -79,7 +83,9 @@ fun LookupBytesIn(v: EncodeView, bytes: Slice[U8]) -> ?U32 {
 				}
 				j += 1
 			}
-			if ok { return .Some(r as U32) }
+			if ok {
+				return .Some(r as U32)
+			}
 		}
 		slot = slot + 1 & v.tableMask
 		probes += 1
@@ -93,22 +99,28 @@ fun LookupBytesIn(v: EncodeView, bytes: Slice[U8]) -> ?U32 {
 fun LookupPairIn(v: EncodeView, a: U32, b: U32) -> ?U32 {
 	let ai = a as I64
 	let bi = b as I64
-	if ai < 0 || ai >= v.rankCount || bi < 0 || bi >= v.rankCount { return .None }
+	if ai < 0 || ai >= v.rankCount || bi < 0 || bi >= v.rankCount {
+		return .None
+	}
 	let am = v.meta[ai]
 	let bm = v.meta[bi]
 	let alen = am.len as I64
 	let blen = bm.len as I64
 	let total = alen + blen
-	if alen <= 0 || blen <= 0 || total > v.maxTokenLength { return .None }
+	if alen <= 0 || blen <= 0 || total > v.maxTokenLength {
+		return .None
+	}
 	let aoff = am.offset as I64
 	let boff = bm.offset as I64
 	let rawHash: U64 = am.hash * v.powPrime[blen] + bm.hash
 	let mixed = MixHash(rawHash)
-	var slot: I64 = (mixed & v.tableMask as U64) as I64
+	var slot: I64 = (mixed & (v.tableMask as U64)) as I64
 	var probes: I64 = 0
 	for probes < v.tableSlots {
 		let r = v.table[slot]
-		if r < 0 { return .None }
+		if r < 0 {
+			return .None
+		}
 		let rank = r as I64
 		let rm = v.meta[rank]
 		if rm.len as I64 == total {
@@ -132,7 +144,9 @@ fun LookupPairIn(v: EncodeView, a: U32, b: U32) -> ?U32 {
 					k += 1
 				}
 			}
-			if ok { return .Some(r as U32) }
+			if ok {
+				return .Some(r as U32)
+			}
 		}
 		slot = slot + 1 & v.tableMask
 		probes += 1
@@ -143,10 +157,12 @@ fun LookupPairIn(v: EncodeView, a: U32, b: U32) -> ?U32 {
 @Inline
 fun HeapSiftDown(heap: List[U64], start: I64, len: I64) {
 	var i = start
-	var cur = heap[start]
+	let cur = heap[start]
 	for i < len {
 		let c0 = i * 4 + 1
-		if c0 >= len { break }
+		if c0 >= len {
+			break
+		}
 		var smallest = c0
 		var best = heap[c0]
 		let cEnd = if c0 + 4 < len { c0 + 4 } else { len }
@@ -159,7 +175,9 @@ fun HeapSiftDown(heap: List[U64], start: I64, len: I64) {
 			}
 			c += 1
 		}
-		if cur <= best { break }
+		if cur <= best {
+			break
+		}
 		heap[i] = best
 		i = smallest
 	}
@@ -170,11 +188,13 @@ fun HeapSiftDown(heap: List[U64], start: I64, len: I64) {
 fun HeapPush(heap: List[U64], key: U64) {
 	heap.Push(key)
 	var i = heap.Len() - 1
-	var cur = key
+	let cur = key
 	for i > 0 {
 		let parent = (i - 1) / 4
 		let pk = heap[parent]
-		if pk <= cur { break }
+		if pk <= cur {
+			break
+		}
 		heap[i] = pk
 		i = parent
 	}
@@ -183,7 +203,9 @@ fun HeapPush(heap: List[U64], key: U64) {
 
 fun Heapify(heap: List[U64]) {
 	let n = heap.Len()
-	if n <= 1 { return }
+	if n <= 1 {
+		return
+	}
 	var i = (n - 2) / 4
 	for i >= 0 {
 		HeapSiftDown(heap, i, n)
@@ -215,7 +237,7 @@ fun HeapPop(heap: List[U64]) -> U64 {
 @NoGC
 @Inline
 fun PackHeapKey(rank: U32, leftIdx: I64) -> U64 {
-	rank as U64 << 32 | leftIdx as U64 & 0xFFFFFFFF as U64
+	((rank as U64) << 32) | ((leftIdx as U64) & (0xFFFFFFFF as U64))
 }
 
 @NoGC
@@ -227,7 +249,7 @@ fun HeapKeyRank(key: U64) -> U32 {
 @NoGC
 @Inline
 fun HeapKeyLeft(key: U64) -> I64 {
-	(key & 0xFFFFFFFF as U64) as I64
+	(key & (0xFFFFFFFF as U64)) as I64
 }
 
 /// Compact linear min-pair merge for short pieces (k <= 64) using stack arrays only.
@@ -265,7 +287,9 @@ fun EncodePieceShort(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! 
 			}
 			j += 1
 		}
-		if bestIdx < 0 { break }
+		if bestIdx < 0 {
+			break
+		}
 		toks[bestIdx] = bestRank
 		var k: I64 = bestIdx + 1
 		for k < count - 1 {
@@ -349,10 +373,16 @@ fun EncodePieceLong(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! T
 		let key = HeapPop(heap)
 		let rank = HeapKeyRank(key)
 		let left = HeapKeyLeft(key)
-		if left < 0 || left >= n || !alive[left] { continue }
-		if pairRank[left] != rank { continue }
+		if left < 0 || left >= n || !alive[left] {
+			continue
+		}
+		if pairRank[left] != rank {
+			continue
+		}
 		let right = next[left] as I64
-		if right < 0 || right >= n || !alive[right] { continue }
+		if right < 0 || right >= n || !alive[right] {
+			continue
+		}
 		tokRank[left] = rank
 		end[left] = end[right]
 		alive[right] = false
@@ -403,7 +433,11 @@ fun EncodePieceLong(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! T
 
 /// Dispatches a single piece to the short or long BPE merge kernel.
 fun EncodePieceInto(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! TiktokenError {
-	if piece.Len() <= 0 { return .Ok(.()) }
-	if piece.Len() <= SHORT_PIECE_MAX { return EncodePieceShort(v, piece, out) }
+	if piece.Len() <= 0 {
+		return .Ok(.())
+	}
+	if piece.Len() <= SHORT_PIECE_MAX {
+		return EncodePieceShort(v, piece, out)
+	}
 	EncodePieceLong(v, piece, out)
 }

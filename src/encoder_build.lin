@@ -1,6 +1,11 @@
 //! Vocabulary compilation (`BuildFromEntries`) and built-in `PresetMini` constructors.
 
-fun BuildFromEntries(entries: List[TokenEntry], specialTokens: List[SpecialToken], kind: PreTokenizerKind, limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+fun BuildFromEntries(
+	entries: List[TokenEntry],
+	specialTokens: List[SpecialToken],
+	kind: PreTokenizerKind,
+	limits: TiktokenLimits,
+) -> BpeEncoder ! TiktokenError {
 	let count = entries.Len()
 	if count <= 0 {
 		return .Err(TiktokenError.InvalidVocab("tiktoken: empty vocabulary"))
@@ -110,7 +115,7 @@ fun BuildFromEntries(entries: List[TokenEntry], specialTokens: List[SpecialToken
 		let rankI = entries[i].rank as I64
 		let m = meta[rankI]
 		let h = MixHash(m.hash)
-		var slot = (h & mask as U64) as I64
+		var slot = (h & (mask as U64)) as I64
 		for table[slot] >= 0 {
 			slot = slot + 1 & mask
 		}
@@ -199,7 +204,11 @@ pub fun PresetMiniWithConfig(cfg: EncoderConfig) -> BpeEncoder ! TiktokenError {
 }
 
 /// Builds a `PresetMini` encoder with explicit pre-tokenizer, special tokens, and budgets.
-pub fun PresetMiniWithKindLimits(kind: PreTokenizerKind, specialTokens: List[SpecialToken], limits: TiktokenLimits) -> BpeEncoder ! TiktokenError {
+pub fun PresetMiniWithKindLimits(
+	kind: PreTokenizerKind,
+	specialTokens: List[SpecialToken],
+	limits: TiktokenLimits,
+) -> BpeEncoder ! TiktokenError {
 	BuildFromEntries(PresetEntries(), specialTokens, kind, limits)
 }
 

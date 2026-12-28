@@ -11,12 +11,20 @@ fun BenchPreset() -> BpeEncoder {
 
 fun BenchMixed64KB() -> String {
 	let target: I64 = 65536
-	let segs: List[String] = ["func encode(text: String) -> List[U32] { /* pure-lin tiktoken benchmark */ return bpe(text) }\n", "用户提示词：请用中文解释 BPE 分词与 Unicode 预分词规则。1234567\n", "日本語のテキストと絵文字 😀🚀🔥 を混ぜたサンプルです。\n", "let counts = [10, 20, 30, 40, 50]; don't stop — it's fast!\n", "0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ !?.,;:()[]{}"]
+	let segs: List[String] = [
+		"func encode(text: String) -> List[U32] { /* pure-lin tiktoken benchmark */ return bpe(text) }\n",
+		"用户提示词：请用中文解释 BPE 分词与 Unicode 预分词规则。1234567\n",
+		"日本語のテキストと絵文字 😀🚀🔥 を混ぜたサンプルです。\n",
+		"let counts = [10, 20, 30, 40, 50]; don't stop — it's fast!\n",
+		"0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ !?.,;:()[]{}",
+	]
 	let sb = StringBuilder.New()
 	var si: I64 = 0
 	for sb.Len() < target {
 		let seg = segs[si % segs.Len()]
-		if sb.Len() + seg.Len() > target { break }
+		if sb.Len() + seg.Len() > target {
+			break
+		}
 		sb.Append(seg)
 		si += 1
 	}
@@ -45,11 +53,11 @@ fun BenchPreTokenize64KB(b: ^testing.Bench) {
 	let data = BenchMixed64KB()
 	let pieces: List[PieceSpan] = []
 	b.SetBytes(data.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		pieces.Clear()
 		PreTokenizeSpansInto(data.Bytes(), .Cl100k, pieces)
 		b.Keep(pieces.Len())
-	})
+	}
 }
 
 @Bench
@@ -57,7 +65,7 @@ fun BenchEncode64KBText(b: ^testing.Bench) {
 	let enc = BenchPreset()
 	let data = BenchMixed64KB()
 	b.SetBytes(data.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match enc.EncodeOrdinaryBytes(data.Bytes()) {
 			.Ok(toks) => {
 				b.Keep(toks.Len())
@@ -69,7 +77,7 @@ fun BenchEncode64KBText(b: ^testing.Bench) {
 				b.Keep(-1)
 			}
 		}
-	})
+	}
 }
 
 @Bench
@@ -94,7 +102,7 @@ fun BenchDecode16kTokens(b: ^testing.Bench) {
 		.Err(_) => 0
 	}
 	b.SetBytes(outBytes)
-	b.Iter(() => {
+	b.Iter { =>
 		match enc.DecodeBytes(tokens) {
 			.Ok(out) => {
 				b.Keep(out.Len())
@@ -103,7 +111,7 @@ fun BenchDecode16kTokens(b: ^testing.Bench) {
 				b.Keep(-1)
 			}
 		}
-	})
+	}
 }
 
 @Bench
@@ -111,7 +119,7 @@ fun BenchEncode100kRepeatedBytes(b: ^testing.Bench) {
 	let enc = BenchPreset()
 	let data = BenchRepeatedString(b'a', 100000)
 	b.SetBytes(100000)
-	b.Iter(() => {
+	b.Iter { =>
 		match enc.EncodeOrdinaryBytes(data.Bytes()) {
 			.Ok(toks) => {
 				b.Keep(toks.Len())
@@ -123,5 +131,5 @@ fun BenchEncode100kRepeatedBytes(b: ^testing.Bench) {
 				b.Keep(-1)
 			}
 		}
-	})
+	}
 }

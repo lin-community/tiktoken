@@ -338,26 +338,43 @@ fun EncodePieceLong(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! T
 	let n = piece.Len()
 	let prev = List[I32].WithCapacity(n)
 	let next = List[I32].WithCapacity(n)
-	let start = List[I32].WithCapacity(n)
-	let end = List[I32].WithCapacity(n)
 	let tokRank = List[U32].WithCapacity(n)
 	let pairRank = List[U32].WithCapacity(n)
 	let alive = List[Bool].WithCapacity(n)
 	let noPair: U32 = 0xFFFFFFFF as U32
 	var aliveCount = n
-	var i: I64 = 0
-	for i < n {
-		prev.Push((i - 1) as I32)
-		next.Push(if i + 1 < n { (i + 1) as I32 } else { -1 })
-		start.Push(i as I32)
-		end.Push((i + 1) as I32)
-		tokRank.Push(v.byteRanks[piece[i] as I64])
-		pairRank.Push(noPair)
-		alive.Push(true)
-		i += 1
+	// SAFETY: all 5 lists are allocated with capacity `n` and completely initialized before any read.
+	unsafe {
+		prev.SetLen(n)
+		next.SetLen(n)
+		tokRank.SetLen(n)
+		pairRank.SetLen(n)
+		alive.SetLen(n)
+	}
+	let br = v.byteRanks
+	fixed (piece, prev, next, tokRank, pairRank, alive, br) {
+		// SAFETY: all buffers are pinned with length `n` (and `br` has 256 byte entries for U8 index).
+		unsafe {
+			let pp = prev.AsPtr()
+			let np = next.AsPtr()
+			let trp = tokRank.AsPtr()
+			let prp = pairRank.AsPtr()
+			let ap = alive.AsPtr()
+			let piep = piece.AsPtr()
+			let brp = br.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				*(pp + i) = (i - 1) as I32
+				*(np + i) = if i + 1 < n { (i + 1) as I32 } else { -1 }
+				*(trp + i) = *(brp + *(piep + i) as I64)
+				*(prp + i) = noPair
+				*(ap + i) = true
+				i += 1
+			}
+		}
 	}
 	let heap = List[U64].WithCapacity(n)
-	i = 0
+	var i: I64 = 0
 	for i < n - 1 {
 		match LookupPairIn(v, tokRank[i], tokRank[i + 1]) {
 			.Some(r) => {
@@ -384,7 +401,6 @@ fun EncodePieceLong(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! T
 			continue
 		}
 		tokRank[left] = rank
-		end[left] = end[right]
 		alive[right] = false
 		pairRank[right] = noPair
 		aliveCount -= 1

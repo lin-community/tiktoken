@@ -1,5 +1,7 @@
 # tiktoken
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency BPE tokenizer compatible with OpenAI `cl100k_base` (GPT-4 / text-embedding-3) and `o200k_base` (GPT-4o / o1 / o3) pre-tokenizer rules, with an O(N log N) merge engine, special-token safety policies, and standard `.tiktoken` / compact `.ltok` vocabulary loading.
 
 ## Features
@@ -13,7 +15,7 @@ Pure-Lin, zero-dependency BPE tokenizer compatible with OpenAI `cl100k_base` (GP
 - **O(N log N) Architecture**:
   - Flat open-addressing hash table (`encoder: Map[String, U32]` plus a flat lookup view) and flat decoder `List[List[U8]]` for O(1) token decode.
   - `@NoGC` linear pre-tokenizer state machine with UTF-8 decoding and `.rodata` `Slice` Unicode Letter/Number range tables (Latin, Greek, Cyrillic, CJK, kana, Hangul, Arabic, Unicode digits), contractions (`'s`/`'t`/`'re`/`'ve`/`'m`/`'ll`/`'d`), 1-3 digit grouping, and newline/whitespace splitting. Strict O(N), no regex and no ReDoS.
-  - Per-piece BPE: short pieces (`<= 64` bytes) use a compact stack-array linear min-pair merge with cached pair ranks; long pieces (`> 64` bytes) use a flat doubly-linked list (`prev`/`next`/`start`/`end`/`alive`) plus a 4-ary min-heap with lazy invalidation and O(1) pair-rank validation.
+  - Per-piece BPE: short pieces (`<= 64` bytes) use a compact stack-array linear min-pair merge with cached pair ranks; long pieces (`> 64` bytes) use a flat doubly-linked list (`prev`/`next`/`alive`, initialized via `SetLen` + `fixed` slice writes) plus a 4-ary min-heap with lazy invalidation and O(1) pair-rank validation.
 - **Special-Token Safety**:
   - `DisallowAll` is the default policy (`Encode` rejects configured special tokens such as `<|endoftext|>` with `.DisallowedSpecialToken`, defending against prompt injection).
   - `AllowSet(List[String])` permits only listed special tokens and rejects all other configured ones.
@@ -27,14 +29,14 @@ Pure-Lin, zero-dependency BPE tokenizer compatible with OpenAI `cl100k_base` (GP
 
 ```toml
 [dependencies]
-"lin-community/tiktoken" = "0.1.0"
+"lin-community/tiktoken" = "0.1.3"
 ```
 
 ```bash
 lin fetch
 ```
 
-Requires Lin `>=0.20.0`.
+Requires Lin `>=0.22.0`.
 
 ## Quick Start
 
@@ -88,7 +90,7 @@ pub fun Main() {
 
 ## Performance Baselines
 
-Measured on isolated official Lin `0.20.2` (`aarch64-macos`) with the deterministic built-in 4096-entry `PresetMini` vocabulary:
+Historical baseline measured on isolated official Lin `0.20.2` (`aarch64-macos`) with the deterministic built-in 4096-entry `PresetMini` vocabulary; current package requires Lin `>=0.22.0`:
 
 ```bash
 lin bench . --samples 5 --time 200ms

@@ -1,5 +1,7 @@
 # tiktoken
 
+[English](README.md) | 简体中文
+
 纯 Lin、零第三方依赖的 BPE 分词器，算法上兼容 OpenAI `cl100k_base`（GPT-4 / text-embedding-3）与 `o200k_base`（GPT-4o / o1 / o3）预分词规则，内置 O(N log N) 归并引擎、特殊 token 安全策略，以及标准 `.tiktoken` 文本格式与紧凑 `.ltok` 二进制缓存加载。
 
 ## 特性
@@ -13,7 +15,7 @@
 - **O(N log N) 架构**：
   - 开放定址扁平哈希表（`encoder: Map[String, U32]` + 扁平查找视图）与扁平解码表 `List[List[U8]]`，O(1) 解码。
   - `@NoGC` 线性预分词状态机：内置 UTF-8 解码与 `.rodata` `Slice` Unicode 字母/数字区间表（覆盖拉丁、希腊、西里尔、CJK、假名、谚文、阿拉伯、Unicode 数字），支持缩写 `'s`/`'t`/`'re`/`'ve`/`'m`/`'ll`/`'d`、1~3 位数字分组与换行/空白边界；严格 O(N)，无正则、无 ReDoS。
-  - 单 piece BPE：短 piece（`<= 64` 字节）使用栈数组紧凑线性最小对归并并缓存相邻对 rank；长 piece（`> 64` 字节）使用扁平双向链表（`prev`/`next`/`start`/`end`/`alive`）+ 4 叉最小堆惰性失效，并以 O(1) 校验对 rank。
+  - 单 piece BPE：短 piece（`<= 64` 字节）使用栈数组紧凑线性最小对归并并缓存相邻对 rank；长 piece（`> 64` 字节）使用扁平双向链表（`prev`/`next`/`alive`，通过 `SetLen` 与 `fixed` 初始化）+ 4 叉最小堆惰性失效，并以 O(1) 校验对 rank。
 - **特殊 token 安全策略**：
   - 默认 `DisallowAll`：`Encode` 遇到已配置特殊 token（如 `<|endoftext|>`）返回 `.DisallowedSpecialToken`，防 Prompt Injection。
   - `AllowSet(List[String])`：仅放行列出的特殊 token，其余配置项仍拒收。
@@ -27,14 +29,14 @@
 
 ```toml
 [dependencies]
-"lin-community/tiktoken" = "0.1.0"
+"lin-community/tiktoken" = "0.1.3"
 ```
 
 ```bash
 lin fetch
 ```
 
-要求 Lin `>=0.20.0`。
+要求 Lin `>=0.22.0`。
 
 ## 快速开始
 
@@ -88,7 +90,7 @@ pub fun Main() {
 
 ## 性能基线（Performance Baselines）
 
-在隔离官方 Lin `0.20.2`（`aarch64-macos`）上使用确定性内置 4096 词项 `PresetMini` 词表实测：
+以下为隔离官方 Lin `0.20.2`（`aarch64-macos`）上使用确定性内置 4096 词项 `PresetMini` 词表的历史基线数据；当前版本要求 Lin `>=0.22.0`：
 
 ```bash
 lin bench . --samples 5 --time 200ms

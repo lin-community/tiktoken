@@ -154,6 +154,57 @@ fun EncodeSpecialBytesCore(enc: BpeEncoder, data: Slice[U8], mode: SpecialTokenM
 	.Ok(out)
 }
 
+@When(BuildTarget.HAS_FS)
+fun ReadFileBounded(path: String, maxBytes: I64, label: String) -> List[U8] ! TiktokenError {
+	if maxBytes <= 0 {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: maxInputBytes must be positive"))
+	}
+	let meta = match fs.Stat(path) {
+		.Ok(m) => m
+		.Err(_) => return .Err(TiktokenError.InvalidVocab("tiktoken: failed to read ${label} file"))
+	}
+	if meta.isDir {
+		return .Err(TiktokenError.InvalidVocab("tiktoken: ${label} path is a directory"))
+	}
+	if meta.size > maxBytes {
+		return .Err(TiktokenError.LimitExceeded("tiktoken: ${label} file exceeds maxInputBytes"))
+	}
+	var f = match fs.File.Open(path) {
+		.Ok(handle) => handle
+		.Err(_) => return .Err(TiktokenError.InvalidVocab("tiktoken: failed to open ${label} file"))
+	}
+	defer f.Close()
+	var initCap = if meta.size > 0 { meta.size } else { 4096 }
+	if initCap > maxBytes {
+		initCap = maxBytes
+	}
+	if initCap > 1048576 {
+		initCap = 1048576
+	}
+	let out = List[U8].WithCapacity(initCap)
+	for true {
+		let rem = maxBytes - out.Len()
+		let want = if rem + 1 < 65536 { rem + 1 } else { 65536 }
+		match f.Read(out, want) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+				if out.Len() > maxBytes {
+					return .Err(TiktokenError.LimitExceeded("tiktoken: ${label} file exceeds maxInputBytes"))
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(TiktokenError.InvalidVocab("tiktoken: failed to read ${label} file"))
+			}
+		}
+	}
+	.Ok(out)
+}
+
 def BpeEncoder {
 	/// Looks up an arbitrary byte slice in the flat open-addressing vocab table.
 	@NoGC
@@ -199,7 +250,7 @@ def BpeEncoder {
 		BpeEncoder.FromTiktokenFileWithLimits(path, specialTokens, preTokenizerKind, TiktokenLimits.Default())
 	}
 
-	/// Loads a `.tiktoken` text file from disk with explicit budgets.
+	/// Loads a `.tiktoken` text file from disk with explicit budgets (bounded before allocation).
 	@When(BuildTarget.HAS_FS)
 	pub fun FromTiktokenFileWithLimits(
 		path: String,
@@ -207,12 +258,8 @@ def BpeEncoder {
 		preTokenizerKind: PreTokenizerKind,
 		limits: TiktokenLimits,
 	) -> BpeEncoder ! TiktokenError {
-		let content = match fs.ReadText(path) {
-			.Ok(s) => s
-			.Err(_) => return .Err(TiktokenError.InvalidVocab("tiktoken: failed to read .tiktoken file"))
-		}
-		let bytes = content.Bytes()
-		BpeEncoder.FromTiktokenBytesWithLimits(bytes, specialTokens, preTokenizerKind, limits)
+		let raw = try ReadFileBounded(path, limits.maxInputBytes, ".tiktoken")
+		BpeEncoder.FromTiktokenBytesWithLimits(raw.AsSlice(), specialTokens, preTokenizerKind, limits)
 	}
 
 	/// Parses a compact `.ltok` binary cache with default budgets.
@@ -245,7 +292,7 @@ def BpeEncoder {
 		BpeEncoder.FromLtokFileWithLimits(path, specialTokens, preTokenizerKind, TiktokenLimits.Default())
 	}
 
-	/// Loads a compact `.ltok` binary cache from disk with explicit budgets.
+	/// Loads a compact `.ltok` binary cache from disk with explicit budgets (binary-safe and bounded).
 	@When(BuildTarget.HAS_FS)
 	pub fun FromLtokFileWithLimits(
 		path: String,
@@ -253,12 +300,8 @@ def BpeEncoder {
 		preTokenizerKind: PreTokenizerKind,
 		limits: TiktokenLimits,
 	) -> BpeEncoder ! TiktokenError {
-		let content = match fs.ReadText(path) {
-			.Ok(s) => s
-			.Err(_) => return .Err(TiktokenError.InvalidVocab("tiktoken: failed to read .ltok file"))
-		}
-		let bytes = content.Bytes()
-		BpeEncoder.FromLtokBytesWithLimits(bytes, specialTokens, preTokenizerKind, limits)
+		let raw = try ReadFileBounded(path, limits.maxInputBytes, ".ltok")
+		BpeEncoder.FromLtokBytesWithLimits(raw.AsSlice(), specialTokens, preTokenizerKind, limits)
 	}
 
 	/// Serializes this vocabulary into the compact `.ltok` binary cache format.
@@ -335,7 +378,7 @@ def BpeEncoder {
 		.Ok(out)
 	}
 
-	fun DecodeBytesRange(self, tokens: List[U32], count: I64) -> List[U8] ! TiktokenError {
+	fun DecodeBytesRange(self, tokens: Slice[U32], count: I64) -> List[U8] ! TiktokenError {
 		if count < 0 || count > tokens.Len() {
 			return .Err(TiktokenError.LimitExceeded("tiktoken: decode count out of range"))
 		}
@@ -388,9 +431,24 @@ def BpeEncoder {
 		.Ok(out)
 	}
 
+	/// Decodes a zero-copy token slice to raw bytes (byte-exact for any vocabulary bytes).
+	pub fun DecodeBytesSlice(self, tokens: Slice[U32]) -> List[U8] ! TiktokenError {
+		self.DecodeBytesRange(tokens, tokens.Len())
+	}
+
+	/// Decodes a zero-copy token slice to a UTF-8 `String`, returning `.InvalidUtf8` on malformed bytes.
+	pub fun DecodeSlice(self, tokens: Slice[U32]) -> String ! TiktokenError {
+		let bytes = try self.DecodeBytesSlice(tokens)
+		let bs = bytes.AsSlice()
+		if !IsValidUtf8Bytes(bs) {
+			return .Err(TiktokenError.InvalidUtf8("tiktoken: decoded bytes are not valid UTF-8"))
+		}
+		.Ok(String.FromBytes(bs))
+	}
+
 	/// Decodes token ids to raw bytes (byte-exact for any vocabulary bytes).
 	pub fun DecodeBytes(self, tokens: List[U32]) -> List[U8] ! TiktokenError {
-		self.DecodeBytesRange(tokens, tokens.Len())
+		self.DecodeBytesRange(tokens.AsSlice(), tokens.Len())
 	}
 
 	/// Decodes token ids to a UTF-8 `String`, returning `.InvalidUtf8` on malformed bytes.
@@ -430,7 +488,7 @@ def BpeEncoder {
 		if toks.Len() <= maxTokens {
 			return .Ok(text)
 		}
-		let bytes = match self.DecodeBytesRange(toks, maxTokens) {
+		let bytes = match self.DecodeBytesRange(toks.AsSlice(), maxTokens) {
 			.Ok(b) => b
 			.Err(e) => return .Err(e)
 		}

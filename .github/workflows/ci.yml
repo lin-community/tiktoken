@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,6 +22,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
+      - name: Disable git autocrlf (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)
@@ -36,7 +42,7 @@ jobs:
         shell: pwsh
         run: |
           $env:LIN_NO_MODIFY_PATH = "1"
-          $env:LIN_VERSION = "0.22.0-rc.1"
+          $env:LIN_VERSION = "${{ env.LIN_VERSION }}"
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "LIN_HOME=$HOME\.lin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -47,15 +53,22 @@ jobs:
       - name: Format check
         run: lin fmt --check .
 
-      - name: Type check
-        run: lin check --deny-warnings .
+      - name: Type check (native)
+        run: lin check --deny-warnings --include-tests .
+
+      - name: Cross-target check (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          lin check --deny-warnings --target x86_64-linux .
+          lin check --deny-warnings --target x86_64-windows .
+          lin check --deny-warnings --target wasm32-wasi .
 
       - name: Run tests
-        run: lin test --no-cache .
+        run: lin test --no-cache -v .
 
       - name: Race tests
         if: runner.os == 'Linux'
-        run: lin test --no-cache --race .
+        run: lin test --no-cache --race -v .
 
       - name: Pure-Lin boundary scan
         if: runner.os == 'Linux'

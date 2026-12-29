@@ -849,3 +849,51 @@ fun TestConcurrentSharedEncoderRace(t: ^testing.Test) {
 	}
 	t.Equal(passed, workers)
 }
+
+@Test
+fun TestEmptySliceDecodeMalformedLtokAndBoundedFileLoad(t: ^testing.Test) {
+	let enc = MustPreset(t)
+
+	// 1. Empty string & empty slice encode/decode boundaries
+	let emptyToks = t.AssertOk(enc.Encode(""))
+	t.Equal(emptyToks.Len(), 0)
+	t.Equal(t.AssertOk(enc.DecodeSlice(emptyToks.AsSlice())), "")
+	t.Equal(t.AssertOk(enc.DecodeBytesSlice(emptyToks.AsSlice())).Len(), 0)
+	t.Equal(t.AssertOk(enc.TruncateToMaxTokens("hello world", 0)), "")
+	_ = t.AssertErr(enc.TruncateToMaxTokens("hello", -1))
+
+	// 2. Single-byte fast path & Slice[U32] zero-copy decode round-trip
+	let oneToks = t.AssertOk(enc.EncodeOrdinary("A"))
+	t.Equal(oneToks.Len(), 1)
+	t.Equal(t.AssertOk(enc.DecodeSlice(oneToks.AsSlice())), "A")
+
+	// 3. Unknown token ID & malformed UTF-8 decode fail closed
+	let badIds: List[U32] = [999999u32]
+	_ = t.AssertErr(enc.DecodeBytesSlice(badIds.AsSlice()))
+	let rawInvalidUtf8: List[U8] = [0xFFu8, 0xFEu8]
+	let rawToks = t.AssertOk(enc.EncodeOrdinaryBytes(rawInvalidUtf8.AsSlice()))
+	let decBytes = t.AssertOk(enc.DecodeBytesSlice(rawToks.AsSlice()))
+	t.Assert(decBytes.AsSlice() == rawInvalidUtf8.AsSlice())
+	_ = t.AssertErr(enc.DecodeSlice(rawToks.AsSlice()))
+
+	// 4. Malformed .ltok binary caches fail closed
+	let emptyLtok: List[U8] = []
+	_ = t.AssertErr(BpeEncoder.FromLtokBytes(emptyLtok.AsSlice(), [], .Cl100k))
+	let badMagicLtok: List[U8] = [b'B', b'A', b'D', b'!', 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	_ = t.AssertErr(BpeEncoder.FromLtokBytes(badMagicLtok.AsSlice(), [], .Cl100k))
+	let truncLtok = enc.ToLtokBytes()
+	_ = t.AssertErr(BpeEncoder.FromLtokBytes(truncLtok.AsSlice()[0..15], [], .Cl100k))
+
+	// 5. Bounded .ltok binary file load via t.TempDir()
+	let dir = t.TempDir()
+	let ltokPath = dir + "/cache.ltok"
+	_ = t.AssertOk(fs.WriteBytes(ltokPath, truncLtok.AsSlice()))
+	let loaded = t.AssertOk(BpeEncoder.FromLtokFile(ltokPath, [], .Cl100k))
+	t.Equal(loaded.VocabSize(), enc.VocabSize())
+
+	// File exceeding maxInputBytes fails closed before decoding
+	var tinyLim = TiktokenLimits.Default()
+	tinyLim.maxInputBytes = truncLtok.Len() - 1
+	_ = t.AssertErr(BpeEncoder.FromLtokFileWithLimits(ltokPath, [], .Cl100k, tinyLim))
+	_ = t.AssertErr(BpeEncoder.FromLtokFileWithLimits(dir, [], .Cl100k, TiktokenLimits.Default()))
+}

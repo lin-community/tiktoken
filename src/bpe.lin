@@ -447,12 +447,20 @@ fun EncodePieceLong(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! T
 	.Ok(.())
 }
 
-/// Dispatches a single piece to the short or long BPE merge kernel.
+/// Dispatches a single piece to the single-byte, short, or long BPE merge kernel.
 fun EncodePieceInto(v: EncodeView, piece: Slice[U8], out: List[U32]) -> Unit ! TiktokenError {
-	if piece.Len() <= 0 {
+	let n = piece.Len()
+	if n <= 0 {
 		return .Ok(.())
 	}
-	if piece.Len() <= SHORT_PIECE_MAX {
+	if n == 1 {
+		if out.Len() >= v.maxOutputTokens {
+			return .Err(TiktokenError.LimitExceeded("tiktoken: output token budget exceeded"))
+		}
+		out.Push(v.byteRanks[piece[0] as I64])
+		return .Ok(.())
+	}
+	if n <= SHORT_PIECE_MAX {
 		return EncodePieceShort(v, piece, out)
 	}
 	EncodePieceLong(v, piece, out)

@@ -40,22 +40,25 @@ fun BuildFromEntries(
 		i += 1
 	}
 	let rankCount = maxRank + 1
-	let decoder: List[List[U8]] = List[List[U8]].WithCapacity(rankCount)
 	let meta: List[TokenMeta] = List[TokenMeta].WithCapacity(rankCount)
-	let empty: List[U8] = []
 	i = 0
 	for i < rankCount {
-		decoder.Push(empty)
 		meta.Push(TokenMeta{ offset: 0; len: 0; hash: 0 as U64 })
 		i += 1
 	}
 	let flatBytes: List[U8] = List[U8].WithCapacity(totalBytes)
-	let encoder: Map[String, U32] = Map.New()
+	let seenTokens: Map[String, Bool] = Map.New()
 	let byteRanks: List[U32] = List[U32].WithCapacity(256)
 	var bi: I64 = 0
 	for bi < 256 {
-		byteRanks.Push(0xFFFFFFFF as U32)
+		byteRanks.Push(NO_PAIR_RANK)
 		bi += 1
+	}
+	let bytePairRanks: List[U32] = List[U32].WithCapacity(65536)
+	var bpi: I64 = 0
+	for bpi < 65536 {
+		bytePairRanks.Push(NO_PAIR_RANK)
+		bpi += 1
 	}
 	i = 0
 	for i < count {
@@ -69,19 +72,18 @@ fun BuildFromEntries(
 		let sl = bytes.AsSlice()
 		let blen = sl.Len()
 		let key = String.FromBytes(sl)
-		if encoder.Has(key) {
+		if seenTokens.Has(key) {
 			return .Err(TiktokenError.InvalidVocab("tiktoken: duplicate token"))
 		}
-		encoder.Set(key, e.rank)
-		let tok = List[U8].WithCapacity(blen)
-		tok.AppendSlice(sl)
-		decoder[rankI] = tok
+		seenTokens.Set(key, true)
 		let tokOff = flatBytes.Len() as I64
 		flatBytes.AppendSlice(sl)
 		let th = HashListSegment(flatBytes, tokOff, blen)
 		meta[rankI] = TokenMeta{ offset: tokOff as I32; len: blen as I32; hash: th }
 		if blen == 1 {
 			byteRanks[sl[0] as I64] = e.rank
+		} else if blen == 2 {
+			bytePairRanks[((sl[0] as I64) << 8) | (sl[1] as I64)] = e.rank
 		}
 		i += 1
 	}
@@ -100,7 +102,7 @@ fun BuildFromEntries(
 		bi += 1
 	}
 	var slots: I64 = 16
-	for slots < count * 2 {
+	for slots < count * 4 {
 		slots = slots * 2
 	}
 	let mask = slots - 1
@@ -161,6 +163,7 @@ fun BuildFromEntries(
 
 	let view = EncodeView{
 		byteRanks: byteRanks
+		bytePairRanks: bytePairRanks
 		meta: meta
 		powPrime: powPrime
 		flatBytes: flatBytes
@@ -172,8 +175,6 @@ fun BuildFromEntries(
 		rankCount: rankCount
 	}
 	let data: ^EncoderData = box EncoderData{
-		encoder: encoder
-		decoder: decoder
 		view: view
 		entryCount: count
 		specialTokens: specialTokens

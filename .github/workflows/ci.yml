@@ -66,9 +66,16 @@ jobs:
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run optimized tests
+        run: lin test --no-cache --opt speed -v .
+
       - name: Race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: UBSan tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
 
       - name: Pure-Lin boundary scan
         if: runner.os == 'Linux'

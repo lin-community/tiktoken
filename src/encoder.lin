@@ -7,8 +7,6 @@ import std.fs
 ///
 /// `BpeEncoder` is immutable after construction and safe to share across coroutines.
 struct EncoderData {
-	encoder: Map[String, U32]
-	decoder: List[List[U8]]
 	view: EncodeView
 	entryCount: I64
 	specialTokens: List[SpecialToken]
@@ -319,7 +317,7 @@ def BpeEncoder {
 		out.Push(0 as U8)
 		AppendU32Le(out, (*self.data).entryCount)
 		var rank: I64 = 0
-		for rank < (*self.data).decoder.Len() {
+		for rank < v.rankCount {
 			let m = v.meta[rank]
 			let blen = m.len as I64
 			if blen > 0 {
@@ -385,46 +383,64 @@ def BpeEncoder {
 		if count > (*self.data).limits.maxOutputTokens {
 			return .Err(TiktokenError.LimitExceeded("tiktoken: token count exceeds maxOutputTokens"))
 		}
-		let initial = if count < 4096 { count } else { 4096 }
-		let out = List[U8].WithCapacity(initial)
 		let v = (*self.data).view
-		let decoder = (*self.data).decoder
 		let specialTokens = (*self.data).specialTokens
+		let specialLen = specialTokens.Len()
 		let maxDecodedBytes = (*self.data).limits.maxInputBytes
+		var totalBytes: I64 = 0
 		var i: I64 = 0
 		for i < count {
 			let id = tokens[i]
 			let r = id as I64
-			var found = false
+			var blen: I64 = 0
 			if r >= 0 && r < v.rankCount {
-				let rm = v.meta[r]
-				if rm.len > 0 {
-					let tok = decoder[r]
-					let ts = tok.AsSlice()
-					if out.Len() + ts.Len() > maxDecodedBytes {
-						return .Err(TiktokenError.LimitExceeded("tiktoken: decoded output exceeds maxInputBytes"))
-					}
-					out.AppendSlice(ts)
-					found = true
-				}
+				blen = v.meta[r].len as I64
 			}
-			if !found {
+			if blen <= 0 {
 				var si: I64 = 0
-				for si < specialTokens.Len() {
+				for si < specialLen {
 					if specialTokens[si].id == id {
-						let sb = specialTokens[si].text.Bytes()
-						if out.Len() + sb.Len() > maxDecodedBytes {
-							return .Err(TiktokenError.LimitExceeded("tiktoken: decoded output exceeds maxInputBytes"))
-						}
-						out.AppendSlice(sb)
-						found = true
+						blen = specialTokens[si].text.Len()
 						break
 					}
 					si += 1
 				}
 			}
-			if !found {
+			if blen <= 0 {
 				return .Err(TiktokenError.UnknownTokenId("tiktoken: unknown token id"))
+			}
+			totalBytes += blen
+			if totalBytes > maxDecodedBytes {
+				return .Err(TiktokenError.LimitExceeded("tiktoken: decoded output exceeds maxInputBytes"))
+			}
+			i += 1
+		}
+		let out = List[U8].WithCapacity(totalBytes)
+		let flat = v.flatBytes.AsSlice()
+		i = 0
+		for i < count {
+			let id = tokens[i]
+			let r = id as I64
+			var blen: I64 = 0
+			var off: I64 = 0
+			if r >= 0 && r < v.rankCount {
+				let rm = v.meta[r]
+				blen = rm.len as I64
+				off = rm.offset as I64
+			}
+			if blen == 1 {
+				out.Push(flat[off])
+			} else if blen > 1 {
+				out.AppendSlice(flat[off..off + blen])
+			} else {
+				var si: I64 = 0
+				for si < specialLen {
+					if specialTokens[si].id == id {
+						out.AppendSlice(specialTokens[si].text.Bytes())
+						break
+					}
+					si += 1
+				}
 			}
 			i += 1
 		}
@@ -520,11 +536,11 @@ def BpeEncoder {
 		let r = id as I64
 		if r >= 0 && r < v.rankCount {
 			let rm = v.meta[r]
-			if rm.len > 0 {
-				let src = (*self.data).decoder[r]
-				let sl = src.AsSlice()
-				let out = List[U8].WithCapacity(sl.Len())
-				out.AppendSlice(sl)
+			let blen = rm.len as I64
+			if blen > 0 {
+				let off = rm.offset as I64
+				let out = List[U8].WithCapacity(blen)
+				out.AppendSlice(v.flatBytes[off..off + blen])
 				return .Some(out)
 			}
 		}

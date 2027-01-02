@@ -97,6 +97,9 @@ fun CpClass(cp: I64) -> I64 {
 		}
 		return 0
 	}
+	if (cp >= 0x4E00 && cp <= 0xA4CF) || (cp >= 0x3040 && cp <= 0x318F) || (cp >= 0xAC00 && cp <= 0xD7AF) {
+		return 1
+	}
 	if IsUnicodeSpace(cp) {
 		return 3
 	}
@@ -109,11 +112,6 @@ fun CpClass(cp: I64) -> I64 {
 	0
 }
 
-@NoGC
-fun IsCrLf(cp: I64) -> Bool {
-	cp == 0x0D || cp == 0x0A
-}
-
 /// Decodes one UTF-8 sequence at `pos`, returning `(codepoint << 3) | byteLength`.
 /// Invalid or truncated sequences yield `(0xFFFD << 3) | 1` so scanning always advances.
 @NoGC
@@ -124,14 +122,10 @@ fun DecodeUtf8At(data: Slice[U8], pos: I64) -> I64 {
 		return (b0 << 3) | 1
 	}
 	if b0 >= 0xC2 && b0 <= 0xDF {
-		if pos + 1 >= n {
+		if pos + 1 >= n || ((data[pos + 1] as I64) & 0xC0) != 0x80 {
 			return (0xFFFD << 3) | 1
 		}
-		let b1 = data[pos + 1] as I64
-		if (b1 & 0xC0) != 0x80 {
-			return (0xFFFD << 3) | 1
-		}
-		let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+		let cp = ((b0 & 0x1F) << 6) | ((data[pos + 1] as I64) & 0x3F)
 		return (cp << 3) | 2
 	}
 	if b0 >= 0xE0 && b0 <= 0xEF {
@@ -140,18 +134,14 @@ fun DecodeUtf8At(data: Slice[U8], pos: I64) -> I64 {
 		}
 		let b1 = data[pos + 1] as I64
 		let b2 = data[pos + 2] as I64
-		if (b2 & 0xC0) != 0x80 {
-			return (0xFFFD << 3) | 1
-		}
-		if b0 == 0xE0 {
-			if b1 < 0xA0 || b1 > 0xBF {
-				return (0xFFFD << 3) | 1
-			}
+		let badB1 = if b0 == 0xE0 {
+			b1 < 0xA0 || b1 > 0xBF
 		} else if b0 == 0xED {
-			if b1 < 0x80 || b1 > 0x9F {
-				return (0xFFFD << 3) | 1
-			}
-		} else if (b1 & 0xC0) != 0x80 {
+			b1 < 0x80 || b1 > 0x9F
+		} else {
+			(b1 & 0xC0) != 0x80
+		}
+		if (b2 & 0xC0) != 0x80 || badB1 {
 			return (0xFFFD << 3) | 1
 		}
 		let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
@@ -164,18 +154,14 @@ fun DecodeUtf8At(data: Slice[U8], pos: I64) -> I64 {
 		let b1 = data[pos + 1] as I64
 		let b2 = data[pos + 2] as I64
 		let b3 = data[pos + 3] as I64
-		if (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
-			return (0xFFFD << 3) | 1
-		}
-		if b0 == 0xF0 {
-			if b1 < 0x90 || b1 > 0xBF {
-				return (0xFFFD << 3) | 1
-			}
+		let badB1 = if b0 == 0xF0 {
+			b1 < 0x90 || b1 > 0xBF
 		} else if b0 == 0xF4 {
-			if b1 < 0x80 || b1 > 0x8F {
-				return (0xFFFD << 3) | 1
-			}
-		} else if (b1 & 0xC0) != 0x80 {
+			b1 < 0x80 || b1 > 0x8F
+		} else {
+			(b1 & 0xC0) != 0x80
+		}
+		if (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 || badB1 {
 			return (0xFFFD << 3) | 1
 		}
 		let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
@@ -196,10 +182,7 @@ fun AsciiLower(b: U8) -> U8 {
 @NoGC
 fun ContractionLenAt(data: Slice[U8], pos: I64) -> I64 {
 	let n = data.Len()
-	if pos < 0 || pos >= n || data[pos] != b'\'' {
-		return 0
-	}
-	if pos + 1 >= n {
+	if pos < 0 || pos + 1 >= n || data[pos] != b'\'' {
 		return 0
 	}
 	let c1 = AsciiLower(data[pos + 1])
@@ -222,7 +205,8 @@ fun ConsumeLetterRun(data: Slice[U8], start: I64, kind: PreTokenizerKind) -> I64
 	for end < n {
 		let b = data[end]
 		if b < 0x80 as U8 {
-			if (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') {
+			let lb = b | (32 as U8)
+			if lb >= b'a' && lb <= b'z' {
 				end += 1
 				continue
 			}
@@ -281,7 +265,7 @@ pub fun NextPieceEnd(data: Slice[U8], start: I64, kind: PreTokenizerKind) -> I64
 	if cls == 1 {
 		return ConsumeLetterRun(data, start, kind)
 	}
-	if !IsCrLf(cp) && cls != 2 {
+	if cp != 0x0D && cp != 0x0A && cls != 2 {
 		let nextPos = start + len
 		if nextPos < n {
 			let nb = data[nextPos]
@@ -366,9 +350,7 @@ pub fun NextPieceEnd(data: Slice[U8], start: I64, kind: PreTokenizerKind) -> I64
 		}
 		for end < n {
 			let b = data[end]
-			if b == b'\r' || b == b'\n' {
-				end += 1
-			} else if kind == .O200k && b == b'/' {
+			if b == b'\r' || b == b'\n' || (kind == .O200k && b == b'/') {
 				end += 1
 			} else {
 				break
@@ -404,7 +386,7 @@ pub fun NextPieceEnd(data: Slice[U8], start: I64, kind: PreTokenizerKind) -> I64
 				break
 			}
 			let qlen = q & 7
-			if IsCrLf(qcp) {
+			if qcp == 0x0D || qcp == 0x0A {
 				lastNewlineEnd = runEnd + qlen
 			}
 			lastCpStart = runEnd
@@ -414,13 +396,10 @@ pub fun NextPieceEnd(data: Slice[U8], start: I64, kind: PreTokenizerKind) -> I64
 		if lastNewlineEnd > 0 {
 			return lastNewlineEnd
 		}
-		if runEnd >= n {
+		if runEnd >= n || count < 2 {
 			return runEnd
 		}
-		if count >= 2 {
-			return lastCpStart
-		}
-		return runEnd
+		return lastCpStart
 	}
 
 	start + len
@@ -445,8 +424,7 @@ pub fun PreTokenizeToStrings(data: Slice[U8], kind: PreTokenizerKind) -> List[St
 	let out: List[String] = List[String].WithCapacity(spans.Len())
 	var i: I64 = 0
 	for i < spans.Len() {
-		let part = data[spans[i].start..spans[i].end]
-		out.Push(String.FromBytes(part))
+		out.Push(String.FromBytes(data[spans[i].start..spans[i].end]))
 		i += 1
 	}
 	out
@@ -460,145 +438,8 @@ pub fun PreTokenizeCount(data: Slice[U8], kind: PreTokenizerKind) -> I64 {
 	var count: I64 = 0
 	for pos < n {
 		let end = NextPieceEnd(data, pos, kind)
-		let e = if end <= pos { pos + 1 } else { end }
-		pos = e
+		pos = if end <= pos { pos + 1 } else { end }
 		count += 1
 	}
 	count
-}
-
-/// Strict RFC 3629 UTF-8 validation over a byte list (NUL allowed).
-@NoGC
-pub fun IsValidUtf8Bytes(data: Slice[U8]) -> Bool {
-	let n = data.Len()
-	var i: I64 = 0
-	for i < n {
-		let b0 = data[i] as I64
-		if b0 < 0x80 {
-			i += 1
-		} else if b0 >= 0xC2 && b0 <= 0xDF {
-			if i + 1 >= n {
-				return false
-			}
-			let b1 = data[i + 1] as I64
-			if (b1 & 0xC0) != 0x80 {
-				return false
-			}
-			i += 2
-		} else if b0 >= 0xE0 && b0 <= 0xEF {
-			if i + 2 >= n {
-				return false
-			}
-			let b1 = data[i + 1] as I64
-			let b2 = data[i + 2] as I64
-			if (b2 & 0xC0) != 0x80 {
-				return false
-			}
-			if b0 == 0xE0 {
-				if b1 < 0xA0 || b1 > 0xBF {
-					return false
-				}
-			} else if b0 == 0xED {
-				if b1 < 0x80 || b1 > 0x9F {
-					return false
-				}
-			} else if (b1 & 0xC0) != 0x80 {
-				return false
-			}
-			i += 3
-		} else if b0 >= 0xF0 && b0 <= 0xF4 {
-			if i + 3 >= n {
-				return false
-			}
-			let b1 = data[i + 1] as I64
-			let b2 = data[i + 2] as I64
-			let b3 = data[i + 3] as I64
-			if (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
-				return false
-			}
-			if b0 == 0xF0 {
-				if b1 < 0x90 || b1 > 0xBF {
-					return false
-				}
-			} else if b0 == 0xF4 {
-				if b1 < 0x80 || b1 > 0x8F {
-					return false
-				}
-			} else if (b1 & 0xC0) != 0x80 {
-				return false
-			}
-			i += 4
-		} else {
-			return false
-		}
-	}
-	true
-}
-
-/// Returns the length of the longest well-formed UTF-8 prefix of `data`.
-@NoGC
-pub fun ValidUtf8PrefixLen(data: Slice[U8]) -> I64 {
-	let n = data.Len()
-	var i: I64 = 0
-	for i < n {
-		let b0 = data[i] as I64
-		if b0 < 0x80 {
-			i += 1
-		} else if b0 >= 0xC2 && b0 <= 0xDF {
-			if i + 1 >= n {
-				return i
-			}
-			let b1 = data[i + 1] as I64
-			if (b1 & 0xC0) != 0x80 {
-				return i
-			}
-			i += 2
-		} else if b0 >= 0xE0 && b0 <= 0xEF {
-			if i + 2 >= n {
-				return i
-			}
-			let b1 = data[i + 1] as I64
-			let b2 = data[i + 2] as I64
-			if (b2 & 0xC0) != 0x80 {
-				return i
-			}
-			if b0 == 0xE0 {
-				if b1 < 0xA0 || b1 > 0xBF {
-					return i
-				}
-			} else if b0 == 0xED {
-				if b1 < 0x80 || b1 > 0x9F {
-					return i
-				}
-			} else if (b1 & 0xC0) != 0x80 {
-				return i
-			}
-			i += 3
-		} else if b0 >= 0xF0 && b0 <= 0xF4 {
-			if i + 3 >= n {
-				return i
-			}
-			let b1 = data[i + 1] as I64
-			let b2 = data[i + 2] as I64
-			let b3 = data[i + 3] as I64
-			if (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
-				return i
-			}
-			if b0 == 0xF0 {
-				if b1 < 0x90 || b1 > 0xBF {
-					return i
-				}
-			} else if b0 == 0xF4 {
-				if b1 < 0x80 || b1 > 0x8F {
-					return i
-				}
-			} else if (b1 & 0xC0) != 0x80 {
-				return i
-			}
-			i += 4
-		} else {
-			return i
-		}
-	}
-	i
 }

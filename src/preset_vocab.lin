@@ -1,0 +1,381 @@
+//! Built-in deterministic 4096-entry `PresetMini` vocabulary generator
+//! (256 single bytes + high-frequency ASCII/UTF-8 roots + generated ASCII bigrams).
+
+fun AddPresetBytes(entries: List[TokenEntry], seen: Map[String, Bool], bytes: List[U8], limit: I64) -> Bool {
+	if entries.Len() >= limit {
+		return false
+	}
+	if bytes.Len() == 0 || bytes.Len() > 4096 {
+		return false
+	}
+	let sl = bytes.AsSlice()
+	let key = String.FromBytes(sl)
+	if seen.Has(key) {
+		return false
+	}
+	seen.Set(key, true)
+	entries.Push(TokenEntry{ bytes: bytes; rank: entries.Len() as U32 })
+	true
+}
+
+fun AddPresetString(entries: List[TokenEntry], seen: Map[String, Bool], s: String, limit: I64) -> Bool {
+	let sl = s.Bytes()
+	let bytes = List[U8].WithCapacity(sl.Len())
+	bytes.AppendSlice(sl)
+	AddPresetBytes(entries, seen, bytes, limit)
+}
+
+fun AddPresetRoots(entries: List[TokenEntry], seen: Map[String, Bool], roots: List[String], limit: I64) {
+	var ri: I64 = 0
+	for ri < roots.Len() {
+		_ = AddPresetString(entries, seen, roots[ri], limit)
+		ri += 1
+	}
+}
+
+fun FillPresetPairs(entries: List[TokenEntry], seen: Map[String, Bool], ab: Slice[U8], limit: I64) {
+	let an = ab.Len()
+	var i: I64 = 0
+	for i < an && entries.Len() < limit {
+		var j: I64 = 0
+		for j < an && entries.Len() < limit {
+			let pair: List[U8] = [ab[i], ab[j]]
+			_ = AddPresetBytes(entries, seen, pair, limit)
+			j += 1
+		}
+		i += 1
+	}
+}
+
+fun FillPresetTriplesFor(entries: List[TokenEntry], seen: Map[String, Bool], ab: Slice[U8], first: U8, limit: I64) {
+	let an = ab.Len()
+	var c: I64 = 0
+	for c < an && entries.Len() < limit {
+		var d: I64 = 0
+		for d < an && entries.Len() < limit {
+			let tri: List[U8] = [first, ab[c], ab[d]]
+			_ = AddPresetBytes(entries, seen, tri, limit)
+			d += 1
+		}
+		c += 1
+	}
+}
+
+fun PresetAsciiRoots() -> List[String] {
+	[
+		" ",
+		"  ",
+		"    ",
+		"\n",
+		"\n\n",
+		"\n\n\n",
+		"\r\n",
+		"\t",
+		"  \n",
+		"\n  ",
+		"the",
+		"and",
+		"ing",
+		"tion",
+		"er",
+		"re",
+		"on",
+		"at",
+		"en",
+		"nd",
+		"ti",
+		"es",
+		"or",
+		"te",
+		"of",
+		"ed",
+		"is",
+		"it",
+		"al",
+		"ar",
+		"st",
+		"to",
+		"nt",
+		"ng",
+		"se",
+		"ha",
+		"as",
+		"ou",
+		"io",
+		"le",
+		"ve",
+		"co",
+		"me",
+		"de",
+		"hi",
+		"ri",
+		"ro",
+		"ic",
+		"ne",
+		"ea",
+		"ra",
+		"ce",
+		"li",
+		"ch",
+		"ll",
+		"be",
+		"ma",
+		"si",
+		"om",
+		"ur",
+		"ca",
+		"el",
+		"ta",
+		"la",
+		"ns",
+		"di",
+		"fo",
+		"ho",
+		"pe",
+		"ec",
+		"pr",
+		"no",
+		"ct",
+		"us",
+		"ac",
+		"ot",
+		"il",
+		"tr",
+		"ly",
+		"nc",
+		"et",
+		"ut",
+		"ss",
+		"so",
+		"rs",
+		"un",
+		"lo",
+		"wa",
+		"ge",
+		"ie",
+		"wh",
+		"ee",
+		"wi",
+		"em",
+		"ad",
+		"ol",
+		"rt",
+		"po",
+		"we",
+		"na",
+		"ul",
+		"ni",
+		"ts",
+		"mo",
+		"ow",
+		"pa",
+		"im",
+		"mi",
+		"ai",
+		"sh",
+		"ir",
+		"su",
+		"id",
+		"os",
+		"iv",
+		"ia",
+		"am",
+		"fi",
+		"ci",
+		"vi",
+		"pl",
+		"ig",
+		"tu",
+		"ev",
+		"ld",
+		"ry",
+		"mp",
+		"fe",
+		"bl",
+		"ab",
+		"gh",
+		"ty",
+		"op",
+		"wo",
+		"sa",
+		"ay",
+		"ex",
+		"ke",
+		"fr",
+		"oo",
+		"av",
+		"ag",
+		"if",
+		"ap",
+		"gr",
+		"od",
+		"bo",
+		"sp",
+		"rd",
+		"do",
+		"uc",
+		"bu",
+		"ei",
+		"ov",
+		"by",
+		"rm",
+		"ep",
+		"tt",
+		"oc",
+		"fa",
+		"ef",
+		"cu",
+		"rn",
+		"sc",
+		"gi",
+		"da",
+		"yo",
+		"cr",
+		"cl",
+		"du",
+		"ga",
+		"qu",
+		"ue",
+		"ff",
+		"ba",
+		"ey",
+		"ls",
+		"va",
+		"um",
+		"pp",
+		"ua",
+		"up",
+		"lu",
+		"go",
+		"ht",
+		"ru",
+		"ug",
+		"ds",
+		"lt",
+		"pi",
+		"rc",
+		"rr",
+		"eg",
+		"au",
+		"ck",
+		"ew",
+		"mu",
+		"br",
+		"bi",
+		"pt",
+		"ak",
+		"ki",
+		"hello",
+		"world",
+		"token",
+		"encode",
+		"decode",
+		"tiktoken",
+		"prompt",
+		"model",
+		"test",
+		"data",
+		"text",
+		"code",
+		"bench",
+		"sample",
+		"repeat",
+		"aaaa",
+		"bbbb",
+		"xxxx",
+		"zzzz",
+		"    ",
+		"        ",
+		"===",
+		"---",
+		"***",
+		"...",
+		"!!!",
+		"???",
+		"()",
+		"{}",
+		"[]",
+		"() ",
+		" => ",
+		"::",
+		"->",
+		"=>",
+		"!=",
+		"==",
+		"<=",
+		">=",
+		"&&",
+		"||",
+		"//",
+		"/*",
+		"*/",
+		"```",
+		"\"\"\"",
+		"''",
+		"``",
+		"0",
+		"1",
+		"2",
+		"3",
+		"4",
+		"5",
+		"6",
+		"7",
+		"8",
+		"9",
+		"10",
+		"12",
+		"123",
+		"100",
+		"2024",
+		"2025",
+		"2026",
+	]
+}
+
+fun PresetUnicodeRoots() -> List[String] {
+	[
+		"你", "好", "你好", "的", "一", "是", "不", "了", "在", "人", "有", "我",
+		"他", "这", "中", "大", "来", "上", "国", "个", "到", "说", "们", "为", "子",
+		"和", "你", "地", "出", "道", "也", "时", "年", "得", "就", "那", "要", "下",
+		"以", "生", "会", "自", "着", "去", "之", "过", "家", "学", "对", "可", "她",
+		"里", "后", "小", "么", "心", "多", "天", "而", "能", "都", "然", "没", "日",
+		"于", "起", "还", "发", "成", "事", "只", "作", "当", "世界", "中文", "文本",
+		"测试", "编码", "解码", "模型", "提示词", "日本語", "日本", "語",
+		"こんにちは", "ありがとう", "テスト", "文字", "東京", "の", "に", "は",
+		"を", "た", "が", "で", "て", "と", "し", "れ", "さ", "ある", "한", "글",
+		"한글", "테스트", "안녕하세요", "문자", "인코딩", "😀", "😁", "😂",
+		"🤖", "🚀", "🔥", "✨", "❤️", "👍", "🎉", "🌍", "📦", "，", "。",
+		"！", "？", "：", "；", "、", "（", "）", "「", "」", "α", "β", "γ", "Α", "Β",
+		"Γ", "привет", "мир", "тест", "سلام", "مرحبا",
+	]
+}
+
+/// Builds the deterministic 4096-entry `PresetMini` vocabulary entries:
+/// 256 single bytes + high-frequency ASCII/UTF-8 roots + generated ASCII bigrams.
+pub fun PresetEntries() -> List[TokenEntry] {
+	const PRESET_SIZE: I64 = 4096
+	let entries: List[TokenEntry] = []
+	let seen: Map[String, Bool] = Map.New()
+	var b: I64 = 0
+	for b < 256 {
+		let one: List[U8] = [b as U8]
+		let sl = one.AsSlice()
+		let key = String.FromBytes(sl)
+		seen.Set(key, true)
+		entries.Push(TokenEntry{ bytes: one; rank: entries.Len() as U32 })
+		b += 1
+	}
+	AddPresetRoots(entries, seen, PresetAsciiRoots(), PRESET_SIZE)
+	AddPresetRoots(entries, seen, PresetUnicodeRoots(), PRESET_SIZE)
+	let alphabet = " etaoinshrdlucmfwypvbgkjqxzETAOINSHRDLUCMFWYPVBGKJQXZ0123456789.,!?;:'\"()[]{}-_/\\\n\t"
+	let ab = alphabet.Bytes()
+	FillPresetPairs(entries, seen, ab, PRESET_SIZE)
+	// Deterministic fallback if roots/pairs somehow did not fill the budget.
+	var a: I64 = 0
+	for a < ab.Len() && entries.Len() < PRESET_SIZE {
+		FillPresetTriplesFor(entries, seen, ab, ab[a], PRESET_SIZE)
+		a += 1
+	}
+	entries
+}

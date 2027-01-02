@@ -6,16 +6,16 @@ Pure-Lin, zero-dependency BPE tokenizer compatible with OpenAI `cl100k_base` (GP
 
 ## Features
 
-- **100% Pure Lin**: zero third-party dependencies, zero `unsafe`, zero `std.ffi` / `@Extern` / `@Link`, works on all targets (including `wasm32` / `js`).
+- **100% Pure Lin**: zero third-party dependencies, zero `std.ffi` / `@Extern` / `@Link`, works on all targets (including `wasm32` / `js`).
 - **Standard Vocabulary Formats**:
   - `.tiktoken` text lines (`<base64_token> <rank>`) via `BpeEncoder.FromTiktokenBytes` / `@When(BuildTarget.HAS_FS) BpeEncoder.FromTiktokenFile`.
   - Compact `.ltok` binary cache via `ToLtokBytes`, `BpeEncoder.FromLtokBytes`, `BpeEncoder.FromLtokFile` (magic `LTOK`, version 1, little-endian).
   - Built-in deterministic 4096-entry `PresetMini()` (256 single bytes + high-frequency ASCII/UTF-8 roots + ASCII bigrams) for offline tests and benchmarks.
 - **Official Configs**: `Cl100kConfig()` / `O200kConfig()` provide pre-tokenizer rules and official special-token tables (`<|endoftext|>`, `<|fim_prefix|>`, `<|fim_middle|>`, `<|fim_suffix|>`, `<|endofprompt|>`).
 - **O(N log N) Architecture**:
-  - Flat open-addressing hash table (`encoder: Map[String, U32]` plus a flat lookup view) and flat decoder `List[List[U8]]` for O(1) token decode.
-  - `@NoGC` linear pre-tokenizer state machine with UTF-8 decoding and `.rodata` `Slice` Unicode Letter/Number range tables (Latin, Greek, Cyrillic, CJK, kana, Hangul, Arabic, Unicode digits), contractions (`'s`/`'t`/`'re`/`'ve`/`'m`/`'ll`/`'d`), 1-3 digit grouping, and newline/whitespace splitting. Strict O(N), no regex and no ReDoS.
-  - Per-piece BPE: short pieces (`<= 64` bytes) use a compact stack-array linear min-pair merge with cached pair ranks; long pieces (`> 64` bytes) use a flat doubly-linked list (`prev`/`next`/`alive`, initialized via `SetLen` + `fixed` slice writes) plus a 4-ary min-heap with lazy invalidation and O(1) pair-rank validation.
+  - Flat open-addressing hash table (`EncodeView` with 25% load factor and `256×256` O(1) single-byte pair lookup table) and flat `flatBytes` + `TokenMeta` buffer for single-allocation O(1) token decode.
+  - `@NoGC` linear pre-tokenizer state machine with UTF-8 decoding, CJK/kana/Hangul fast path, and `.rodata` `Slice` Unicode Letter/Number range tables (Latin, Greek, Cyrillic, CJK, kana, Hangul, Arabic, Unicode digits), contractions (`'s`/`'t`/`'re`/`'ve`/`'m`/`'ll`/`'d`), 1-3 digit grouping, and newline/whitespace splitting. Strict O(N), no regex and no ReDoS.
+  - Per-piece BPE: 1-byte and 2-byte fast paths; tiny (`<= 16` bytes) and short (`<= 64` bytes) pieces use compact stack-array linear min-pair merges with cached pair ranks; long pieces (`> 64` bytes) use a flat doubly-linked list (`prev`/`next`/`tokRank`/`pairRank`, initialized via `SetLen` + `fixed` slice writes) plus a 4-ary min-heap with lazy invalidation and O(1) pair-rank validation.
 - **Special-Token Safety**:
   - `DisallowAll` is the default policy (`Encode` rejects configured special tokens such as `<|endoftext|>` with `.DisallowedSpecialToken`, defending against prompt injection).
   - `AllowSet(List[String])` permits only listed special tokens and rejects all other configured ones.
@@ -29,7 +29,7 @@ Pure-Lin, zero-dependency BPE tokenizer compatible with OpenAI `cl100k_base` (GP
 
 ```toml
 [dependencies]
-"lin-community/tiktoken" = "0.1.3"
+"lin-community/tiktoken" = "0.1.6"
 ```
 
 ```bash
@@ -81,7 +81,7 @@ pub fun Main() {
 | `Encode(text)` | Default `DisallowAll` encode. |
 | `EncodeOrdinary(text)` / `EncodeOrdinaryBytes(data)` | Encode all bytes as ordinary text (no special scanning). |
 | `EncodeWithSpecial(text, mode)` / `EncodeWithSpecialBytes(data, mode)` | Encode with explicit `SpecialTokenMode`. |
-| `DecodeBytes(tokens)` / `Decode(tokens)` | Byte-exact decode / strict UTF-8 string decode. |
+| `DecodeBytes(tokens)` / `Decode(tokens)` / `DecodeBytesSlice` / `DecodeSlice` | Byte-exact decode / strict UTF-8 string decode (with zero-copy `Slice[U32]` variants). |
 | `CountTokens(text)` / `CountTokensOrdinary(text)` | Token count under default / ordinary policy. |
 | `TruncateToMaxTokens(text, maxTokens)` | Token truncation that never splits a UTF-8 code point. |
 | `TokenRank` / `TokenRankString` / `PairRank` / `TokenBytes` | Vocabulary lookup helpers. |
@@ -90,32 +90,34 @@ pub fun Main() {
 
 ## Performance Baselines
 
-Historical baseline measured on isolated official Lin `0.20.2` (`aarch64-macos`) with the deterministic built-in 4096-entry `PresetMini` vocabulary; current package requires Lin `>=0.22.0`:
+Measured on `tiktoken 0.1.6` with official Lin `0.22.0` (`aarch64-macos`) using the deterministic built-in 4096-entry `PresetMini` vocabulary:
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: |
-| `BenchPreTokenize64KB` | 2.9 ms | 21.9 MB/s | 0 B | 0 |
-| `BenchEncode64KBText` | 14.0 ms | 4.5 MB/s | 258.9 KB | 18 |
-| `BenchDecode16kTokens` | 908.7 µs | 21.9 MB/s | 60.0 KB | 5 |
-| `BenchEncode100kRepeatedBytes` | 88.3 ms | 1.1 MB/s | 3.4 MB | 18 |
+| `BenchPreTokenize64KB` | 704.1 µs | 88.8 MB/s | 0 B | 0 |
+| `BenchEncode64KBText` | 3.3 ms | 18.7 MB/s | 258.2 KB | 12 |
+| `BenchDecode16kTokens` | 301.4 µs | 66.0 MB/s | 20.4 KB | 2 |
+| `BenchEncode100kRepeatedBytes` | 21.3 ms | 4.5 MB/s | 2.5 MB | 12 |
 
 - `BenchPreTokenize64KB` runs the allocation-free `@NoGC` pre-tokenizer over a 64 KiB mixed English/CJK/Japanese/emoji/digits buffer.
 - `BenchEncode64KBText` rotates diverse text segments; `PresetMini` is a compact 4096-entry offline vocabulary, so it emits more tokens (and performs fewer merges) than a full 100k/200k production vocabulary. The O(N log N) scaling invariant is covered by `TestScalingBpe10kVs100kRepeatedBytes` (`t(100k) / t(10k) <= 20`).
-- `BenchEncode100kRepeatedBytes` is an honest worst-case long-piece heap workload (no repeated-byte shortcut); the reference target is ~50 ms and the measured value is reported as-is.
+- `BenchEncode100kRepeatedBytes` is an honest worst-case long-piece heap workload (no repeated-byte shortcut).
 - All budgets and safety checks remain active in benchmarks.
 
 ## Testing & Benchmarks
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 Test coverage includes byte-exact roundtrips (ASCII / Chinese / Japanese / emoji / random bytes), `cl100k` and `o200k` pre-tokenizer rule vectors, `CountTokens == Encode.Len`, UTF-8-safe truncation, **differential testing** (`TestDiffHeapBpeVsNaiveRef`: 300 pieces of length 1..256 against a naive scan-and-merge reference), malformed `.tiktoken` / `.ltok` rejection, limit boundaries, unknown token IDs, special-token policies, 10k vs 100k O(N log N) scaling, 1 MiB mixed-Unicode stress roundtrip, and an 8-coroutine shared-encoder `--race` stress test.
